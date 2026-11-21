@@ -42,7 +42,7 @@ get_header();
     <div class="stat">
       <div class="num">8%</div>
       <div class="label">of ChatGPT citations overlap with Google's top results</div>
-      <div class="src">Ahrefs Brand Radar, 2026</div>
+      <div class="src">Ahrefs Brand Radar, 2025</div>
     </div>
     <div class="stat">
       <div class="num">+35%</div>
