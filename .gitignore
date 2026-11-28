@@ -6,7 +6,6 @@ cache/
 .DS_Store
 Thumbs.db
 
-# Default themes and stock plugins
 themes/twentytwenty*/
-plugins/akismet/
-plugins/hello.php
+plugins/*
+!plugins/index.php

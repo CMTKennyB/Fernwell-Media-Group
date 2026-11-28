@@ -11,6 +11,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **fmg-hardening (v1.2.0)**: comment feeds return 410 and the comment-feed `<link>` is dropped from `<head>`.
+- **fmg-analytics → fmg-tag-manager (v2.0.0)**: GA4 now loads through Google Tag Manager (container `GTM-KWXRS796`) instead of directly. Consent gating preserved; `<noscript>` iframe added on `wp_body_open`.
 - **The site is now a research and education resource.** Fernwell Media
   Group no longer offers consulting. The homepage, header, posts, structured
   data, llms.txt and robots.txt now describe a project that studies how AI
