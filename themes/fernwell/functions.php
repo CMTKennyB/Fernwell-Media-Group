@@ -6,7 +6,8 @@
  *
  * File: Theme Functions
  * Purpose: Theme supports, style and font enqueue, SVG favicon fallback,
- * and the site-wide JSON-LD schema graph.
+ * head metadata, llms.txt, and sitemap rules. The JSON-LD schema graph
+ * lives in inc/schema.php.
  *
  * Location:
  *   /wp-content/themes/fernwell/functions.php
@@ -16,9 +17,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'FERNWELL_VERSION', '3.0.0' );
-
 require get_theme_file_path( 'inc/post-meta.php' );
+require get_theme_file_path( 'inc/schema.php' );
 
 /**
  * Theme supports.
@@ -51,10 +51,10 @@ function fernwell_scripts() {
 		array(),
 		null
 	);
-	wp_enqueue_style( 'fernwell-style', get_stylesheet_uri(), array( 'fernwell-fonts' ), FERNWELL_VERSION );
-	wp_enqueue_script( 'fernwell-nav', get_theme_file_uri( 'assets/js/nav.js' ), array(), FERNWELL_VERSION, true );
+	wp_enqueue_style( 'fernwell-style', get_stylesheet_uri(), array( 'fernwell-fonts' ), null );
+	wp_enqueue_script( 'fernwell-nav', get_theme_file_uri( 'assets/js/nav.js' ), array(), null, true );
 	if ( is_home() || is_singular( 'post' ) ) {
-		wp_enqueue_script( 'fernwell-answers-nav', get_theme_file_uri( 'assets/js/answers-nav.js' ), array(), FERNWELL_VERSION, true );
+		wp_enqueue_script( 'fernwell-answers-nav', get_theme_file_uri( 'assets/js/answers-nav.js' ), array(), null, true );
 	}
 }
 add_action( 'wp_enqueue_scripts', 'fernwell_scripts' );
@@ -79,9 +79,56 @@ function fernwell_answers_url() {
 }
 
 /**
+ * The Fernwell Scanner 3.0 store URL. While empty, every book surface
+ * (homepage section, nav link, post button, sitemap entry, Book schema node,
+ * llms.txt line) stays hidden. Set here or in wp-config.php.
+ */
+if ( ! defined( 'FERNWELL_BOOK_URL' ) ) {
+	define( 'FERNWELL_BOOK_URL', 'https://www.amazon.com/dp/B0HPF7N6BY' );
+}
+
+/**
+ * The book's store URL, or an empty string when no listing is live yet.
+ */
+function fernwell_book_url() {
+	return (string) FERNWELL_BOOK_URL;
+}
+
+/**
+ * Homepage questions and answers, the single source for the visible copy in
+ * front-page.php and the FAQPage schema. The first entry is the answer-first
+ * definition box; its 'term' is the bolded lead the answer opens with. The
+ * rest render as the FAQ section, in order. Plain text: templates escape it.
+ */
+function fernwell_faqs() {
+	return array(
+		array(
+			'q'    => 'What is Answer Engine Optimization (AEO)?',
+			'term' => 'Answer Engine Optimization (AEO)',
+			'a'    => 'Answer Engine Optimization (AEO) is the practice of making you understandable, citable, and nameable by the AI engines answering your customers’ questions. Where SEO competes for rankings, AEO competes for inclusion in the answer.',
+		),
+		array(
+			'q' => 'What’s the difference between AEO and SEO?',
+			'a' => 'SEO optimizes for visibility in ranked search results. AEO optimizes for inclusion in AI-generated answers. Strong SEO helps engines find you, but it does not guarantee they will understand, cite, or name you. AEO builds on this foundation with entity definition, structured data, information architecture, answer-first content, and direct measurement of AI answers.',
+		),
+		array(
+			'q' => 'How do I know if AI engines are naming me?',
+			'a' => 'Ask the questions your customers actually ask and measure who gets named, who gets cited, and who gets left out. A single prompt tells you very little. A repeatable benchmark across engines, questions, and competitors measures your namability and shows who is taking your place in the answer. The free scan above checks the groundwork: whether an engine can read and cite the page.',
+		),
+		array(
+			'q' => 'How long does AEO take to work?',
+			'a' => 'There isn’t a universal timeline. Technical changes can appear as engines recrawl, while changes in namability and citation share can take longer and vary by engine. This is why you keep testing the same questions after every change. Repeat measurement shows what moved, what didn’t, and what to do next.',
+		),
+		array(
+			'q' => 'Do I need AEO if I already invest in SEO?',
+			'a' => 'Probably. Strong SEO gives AEO a better foundation, but it does not answer the same question. SEO tells you whether people can find you in search results. AEO tells you whether an engine understands, cites, and names you when it answers that question. Measure first: a benchmark shows whether there is actually a gap before you invest in fixing one.',
+		),
+	);
+}
+
+/**
  * One-line description of the Fernwell Answers section, shared by the
- * meta description and the Blog schema node. Mirrors the visible intro
- * copy in index.php; keep the three in sync.
+ * meta description, the Blog schema node, and the intro in index.php.
  */
 function fernwell_answers_description() {
 	return "Direct answers to the questions you're asking about AI search and being visible where buying decisions now start.";
@@ -206,7 +253,7 @@ remove_action( 'template_redirect', 'wp_shortlink_header', 11 );
  */
 function fernwell_social_meta() {
 	$title       = wp_get_document_title();
-	$description = 'Fernwell Media Group is an independent Answer Engine Optimization (AEO) consultancy founded by Kenneth Raymond. We help businesses get named and cited when AI engines answer.';
+	$description = 'Fernwell Media Group is an Answer Engine Optimization (AEO) research and education project by Kenneth Raymond. It studies how AI engines read, cite, and name sources, and publishes the method.';
 	$url         = home_url( '/' );
 	$type        = 'website';
 
@@ -271,6 +318,14 @@ function fernwell_social_meta() {
 add_action( 'wp_head', 'fernwell_social_meta', 4 );
 
 /**
+ * URL of the Answers listing page being viewed: the listing itself on page
+ * one, the paginated URL after that. Shared by the canonical and the schema.
+ */
+function fernwell_answers_page_url() {
+	return is_paged() ? get_pagenum_link( (int) get_query_var( 'paged' ) ) : fernwell_answers_url();
+}
+
+/**
  * rel=canonical for the Answers listing. Core emits one only on singular
  * pages, so the theme adds it here to match the listing's og:url and schema
  * (fernwell_answers_url()). Paginated pages point at themselves.
@@ -279,8 +334,7 @@ function fernwell_answers_canonical() {
 	if ( ! is_home() || is_front_page() ) {
 		return;
 	}
-	$url = is_paged() ? get_pagenum_link( (int) get_query_var( 'paged' ) ) : fernwell_answers_url();
-	echo '<link rel="canonical" href="' . esc_url( $url ) . '" />' . "\n";
+	echo '<link rel="canonical" href="' . esc_url( fernwell_answers_page_url() ) . '" />' . "\n";
 }
 add_action( 'wp_head', 'fernwell_answers_canonical', 4 );
 
@@ -335,9 +389,14 @@ add_filter( 'query_vars', 'fernwell_llms_query_var' );
 
 function fernwell_llms_serve() {
 	if ( get_query_var( 'fernwell_llms' ) ) {
-		// One canonical URL: the slashed form goes back to the bare file path.
+		// One canonical URL: the slashed form, and any host other than the
+		// home URL's (www, a preview domain), go back to the bare file path.
 		$path = isset( $_SERVER['REQUEST_URI'] ) ? wp_parse_url( wp_unslash( $_SERVER['REQUEST_URI'] ), PHP_URL_PATH ) : '';
-		if ( is_string( $path ) && '/' === substr( $path, -1 ) ) {
+		$home = wp_parse_url( home_url() );
+		$want = strtolower( $home['host'] . ( isset( $home['port'] ) ? ':' . $home['port'] : '' ) );
+		$have = isset( $_SERVER['HTTP_HOST'] ) ? strtolower( wp_unslash( $_SERVER['HTTP_HOST'] ) ) : $want;
+		$host = preg_replace( '/:(?:80|443)$/', '', $have ) === preg_replace( '/:(?:80|443)$/', '', $want );
+		if ( ( is_string( $path ) && '/' === substr( $path, -1 ) ) || ! $host ) {
 			wp_safe_redirect( home_url( '/llms.txt' ), 301 );
 			exit;
 		}
@@ -345,6 +404,11 @@ function fernwell_llms_serve() {
 		if ( file_exists( $file ) ) {
 			header( 'Content-Type: text/plain; charset=utf-8' );
 			$contents = file_get_contents( $file );
+			if ( fernwell_book_url() ) {
+				// The book joins the Resources list, last entry before Key Pages.
+				$book     = '- [The Fernwell Scanner 3.0](' . fernwell_book_url() . '): The book. The full method behind the free scan: every check, why it earns its points, and the published engine rules it rests on.';
+				$contents = str_replace( "\n\n## Key Pages", "\n" . $book . "\n\n## Key Pages", $contents );
+			}
 			$answers  = fernwell_llms_answers_section();
 			if ( $answers ) {
 				$pos = strpos( $contents, '## About' );
@@ -377,7 +441,7 @@ add_filter( 'redirect_canonical', 'fernwell_llms_canonical' );
  * crawlers read always names the citable posts without manual upkeep.
  */
 function fernwell_llms_answers_section() {
-	$posts = get_posts( array( 'numberposts' => -1, 'post_status' => 'publish' ) );
+	$posts = get_posts( array( 'numberposts' => -1, 'post_status' => 'publish', 'meta_query' => fernwell_indexable_meta_query() ) );
 	if ( ! $posts ) {
 		return '';
 	}
@@ -451,6 +515,24 @@ function fernwell_lede_class( $content ) {
 add_filter( 'the_content', 'fernwell_lede_class', 9 );
 
 /**
+ * The post's lede paragraph as plain text: the direct answer, the same first
+ * <p> that fernwell_lede_class() stamps with .answer-lede. Blocks are rendered
+ * and text run through wpautop so classic and block posts both resolve, then
+ * entities are decoded so the schema carries real characters. Empty string if
+ * the post opens with no paragraph.
+ *
+ * @param WP_Post $post
+ * @return string
+ */
+function fernwell_answer_lede( $post ) {
+	$html = wpautop( do_blocks( strip_shortcodes( $post->post_content ) ) );
+	if ( preg_match( '/<p\b[^>]*>(.*?)<\/p>/is', $html, $m ) ) {
+		return trim( html_entity_decode( wp_strip_all_tags( $m[1] ), ENT_QUOTES, 'UTF-8' ) );
+	}
+	return '';
+}
+
+/**
  * Listing excerpts end in an ellipsis so it's visually clear there's more
  * to read. Manual excerpts never get excerpt_more, so swap the trailing
  * period for one here. Scoped to the Answers listing loop; the excerpt
@@ -465,11 +547,18 @@ function fernwell_excerpt_ellipsis( $excerpt ) {
 add_filter( 'get_the_excerpt', 'fernwell_excerpt_ellipsis', 20 );
 
 /**
- * Feeds credit the public byline, matching the hardcoded byline in
- * single.php, instead of the account's display name.
+ * Public byline on Fernwell Answers, shared by single.php and feeds. The
+ * schema credits the same person through the #kenneth node.
+ */
+function fernwell_byline() {
+	return 'Kenneth Raymond';
+}
+
+/**
+ * Feeds credit the public byline instead of the account's display name.
  */
 function fernwell_feed_author( $name ) {
-	return is_feed() ? 'Kenneth Raymond' : $name;
+	return is_feed() ? fernwell_byline() : $name;
 }
 add_filter( 'the_author', 'fernwell_feed_author' );
 
@@ -550,275 +639,3 @@ function fernwell_sitemap_entry( $entry, $post ) {
 	return $entry;
 }
 add_filter( 'fmg_aeo_sitemap_entry', 'fernwell_sitemap_entry', 10, 2 );
-
-/**
- * Structured data: one connected graph, every node cross-referenced by @id.
- *
- * Sitewide: ProfessionalService (#org), Person (#kenneth), WebSite (#website),
- * and a WebPage node for the current URL. Front page adds FAQPage and the four
- * Service nodes. The Answers surfaces (posts page + single posts) add a Blog
- * node named Fernwell Answers. Singular pages add BreadcrumbList; posts add
- * Article, anchored to the Blog node.
- * The FAQ answers here must mirror the visible copy in front-page.php: the
- * answer-first box (the "What is AEO?" entry) and the FAQ section, verbatim.
- */
-function fernwell_schema() {
-	$base = home_url( '/' );
-
-	$current_url = $base;
-	if ( is_singular() ) {
-		$current_url = get_permalink();
-	} elseif ( is_home() ) {
-		$page_for_posts = get_option( 'page_for_posts' );
-		$current_url    = $page_for_posts ? get_permalink( $page_for_posts ) : $base;
-	}
-
-	$services = array(
-		array(
-			'name' => 'AI Visibility Audit',
-			'desc' => 'Find out whether AI names you, who it names instead, and why. We test the questions your customers actually ask across ChatGPT, Claude, Perplexity, Gemini, and Google AI Overviews, benchmark your namability against competitors, and deliver a prioritized list of fixes.',
-		),
-		array(
-			'name' => 'AEO Sprint',
-			'desc' => 'We turn the audit into the stuff engines need: structured data, entity consistency, information architecture, and answer-first rewrites of the pages most likely to shape AI answers about you.',
-		),
-		array(
-			'name' => 'AI Visibility Monitoring',
-			'desc' => 'We continue testing the questions that matter in your market across leading AI engines and track namability, citation share, and competitor movement over time. You see what changed, what didn\'t, and what to do next.',
-		),
-		array(
-			'name' => 'Team Enablement',
-			'desc' => 'Workshops and advisory for marketing teams and agencies that want to build AEO capability in-house. We’ll teach the framework, measurement, and implementation. Your team keeps the method.',
-		),
-	);
-
-	$graph = array(
-		array(
-			'@type'         => 'ProfessionalService',
-			'@id'           => $base . '#org',
-			'name'          => 'Fernwell Media Group',
-			'alternateName' => 'FMG',
-			'description'   => 'Independent Answer Engine Optimization (AEO) consultancy: AI visibility audits, schema and entity implementation, and AI visibility monitoring across ChatGPT, Claude, Perplexity, Gemini, and Google AI Overviews.',
-			'url'           => $base,
-			'image'         => array(
-				'@type'  => 'ImageObject',
-				'url'    => get_theme_file_uri( 'assets/og-card.png' ),
-				'width'  => 1200,
-				'height' => 630,
-			),
-			'founder'       => array( '@id' => $base . '#kenneth' ),
-			'areaServed'    => 'United States',
-			'email'         => 'mailto:hello@fernwellgroup.com',
-			'knowsAbout'    => array(
-				'Answer Engine Optimization',
-				'Generative Engine Optimization',
-				'Structured data and schema.org markup',
-				'Entity SEO',
-				'AI search visibility',
-			),
-			'sameAs'        => array(
-				'https://github.com/CMTKennyB/Fernwell-Media',
-			),
-		),
-		array(
-			'@type'       => 'Person',
-			'@id'         => $base . '#kenneth',
-			'name'        => 'Kenneth Raymond',
-			'jobTitle'    => 'Founder, Answer Engine Optimization Consultant',
-			'description' => 'Communications systems and knowledge infrastructure specialist. Founder of Fernwell Media Group, an independent AEO consultancy.',
-			'url'         => $base . '#about',
-			'email'       => 'mailto:hello@fernwellgroup.com',
-			'worksFor'    => array( '@id' => $base . '#org' ),
-			'knowsAbout'  => array(
-				'Answer Engine Optimization',
-				'Communications systems',
-				'Knowledge infrastructure',
-				'Information architecture',
-			),
-			'sameAs'      => array(
-				'https://www.linkedin.com/in/kenny-raymond/',
-			),
-			'hasCredential' => array(
-				'@type'              => 'EducationalOccupationalCredential',
-				'credentialCategory' => 'degree',
-				'educationalLevel'   => 'Bachelor of Science',
-				'name'               => 'BS Human Communication',
-				'recognizedBy'       => array(
-					'@type' => 'CollegeOrUniversity',
-					'name'  => 'Arizona State University',
-				),
-			),
-		),
-		array(
-			'@type'     => 'WebSite',
-			'@id'       => $base . '#website',
-			'name'      => 'Fernwell Media Group',
-			'url'       => $base,
-			'publisher' => array( '@id' => $base . '#org' ),
-			'inLanguage' => 'en-US',
-		),
-		array(
-			'@type'      => 'WebPage',
-			'@id'        => $current_url . '#webpage',
-			'url'        => $current_url,
-			'name'       => wp_get_document_title(),
-			'isPartOf'   => array( '@id' => $base . '#website' ),
-			'about'      => array( '@id' => $base . '#org' ),
-			'inLanguage' => 'en-US',
-		),
-	);
-
-	if ( is_front_page() ) {
-		// Anchor the homepage's dates to real site-content activity.
-		$home   = fernwell_home_dates();
-		$wp_key = array_key_last( $graph );
-		$graph[ $wp_key ]['datePublished'] = $home['published'];
-		$graph[ $wp_key ]['dateModified']  = $home['modified'];
-	}
-
-	$answers_url = fernwell_answers_url();
-
-	if ( is_home() || is_singular( 'post' ) ) {
-		$blog = array(
-			'@type'       => 'Blog',
-			'@id'         => $answers_url . '#blog',
-			'name'        => 'Fernwell Answers',
-			'description' => fernwell_answers_description(),
-			'url'         => $answers_url,
-			'publisher'   => array( '@id' => $base . '#org' ),
-			'isPartOf'    => array( '@id' => $base . '#website' ),
-			'inLanguage'  => 'en-US',
-		);
-		// The listing enumerates the series. Single posts point up through
-		// isPartOf instead: on a post page the other posts would be bare @id
-		// references that validators flag, and the list grows with every post.
-		if ( is_home() ) {
-			$blog['blogPost'] = array();
-			foreach ( get_posts( array( 'numberposts' => -1, 'post_status' => 'publish', 'fields' => 'ids' ) ) as $answer_id ) {
-				$blog['blogPost'][] = array( '@id' => get_permalink( $answer_id ) . '#article' );
-			}
-		}
-		$graph[] = $blog;
-	}
-
-	if ( is_front_page() ) {
-		foreach ( $services as $i => $svc ) {
-			$graph[] = array(
-				'@type'       => 'Service',
-				'@id'         => $base . '#service-' . ( $i + 1 ),
-				'name'        => $svc['name'],
-				'description' => $svc['desc'],
-				'serviceType' => 'Answer Engine Optimization',
-				'provider'    => array( '@id' => $base . '#org' ),
-				'areaServed'  => 'United States',
-			);
-		}
-	}
-
-	if ( is_singular() && ! is_front_page() ) {
-		$crumbs = array(
-			array( 'name' => 'Home', 'item' => $base ),
-		);
-		if ( is_singular( 'post' ) ) {
-			$crumbs[] = array( 'name' => 'Fernwell Answers', 'item' => $answers_url );
-		}
-		$crumbs[] = array( 'name' => get_the_title(), 'item' => $current_url );
-
-		$items = array();
-		foreach ( $crumbs as $i => $crumb ) {
-			$items[] = array(
-				'@type'    => 'ListItem',
-				'position' => $i + 1,
-				'name'     => $crumb['name'],
-				'item'     => $crumb['item'],
-			);
-		}
-		$graph[] = array(
-			'@type'           => 'BreadcrumbList',
-			'@id'             => $current_url . '#breadcrumb',
-			'itemListElement' => $items,
-		);
-	}
-
-	if ( is_front_page() ) {
-		$faqs = array(
-			array(
-				'q' => 'What is Answer Engine Optimization (AEO)?',
-				'a' => 'Answer Engine Optimization (AEO) is the practice of making you understandable, citable, and nameable by the AI engines answering your customers’ questions. Where SEO competes for rankings, AEO competes for inclusion in the answer.',
-			),
-			array(
-				'q' => 'What’s the difference between AEO and SEO?',
-				'a' => 'SEO optimizes for visibility in ranked search results. AEO optimizes for inclusion in AI-generated answers. Strong SEO helps engines find you, but it does not guarantee they will understand, cite, or name you. AEO builds on this foundation with entity definition, structured data, information architecture, answer-first content, and direct measurement of AI answers.',
-			),
-			array(
-				'q' => 'How do I know if AI engines are naming me?',
-				'a' => 'Ask the questions your customers actually ask and measure who gets named, who gets cited, and who gets left out. A single prompt tells you very little. A repeatable benchmark across engines, questions, and competitors measures your namability and shows who is taking your place in the answer. This is what the AI Visibility Audit does.',
-			),
-			array(
-				'q' => 'How long does AEO take to work?',
-				'a' => 'There isn’t a universal timeline. Technical changes can appear as engines recrawl, while changes in namability and citation share can take longer and vary by engine. This is why we keep testing the same questions after changes are made. Monitoring shows what moved, what didn’t, and what to do next.',
-			),
-			array(
-				'q' => 'Do I need AEO if I already invest in SEO?',
-				'a' => 'Probably. Strong SEO gives AEO a better foundation, but it does not answer the same question. SEO tells you whether people can find you in search results. AEO tells you whether an engine understands, cites, and names you when it answers that question. An audit shows whether there is actually a gap before you invest in fixing one.',
-			),
-		);
-
-		$main = array();
-		foreach ( $faqs as $faq ) {
-			$main[] = array(
-				'@type'          => 'Question',
-				'name'           => $faq['q'],
-				'acceptedAnswer' => array(
-					'@type' => 'Answer',
-					'text'  => $faq['a'],
-				),
-			);
-		}
-		$graph[] = array(
-			'@type'      => 'FAQPage',
-			'@id'        => $base . '#faq',
-			'mainEntity' => $main,
-		);
-	}
-
-	if ( is_singular( 'post' ) ) {
-		global $post;
-		$abstract = fernwell_post_meta_description( $post->ID );
-		if ( ! $abstract ) {
-			$abstract = wp_strip_all_tags( get_the_excerpt( $post ) );
-		}
-		$article = array(
-			'@type'            => 'BlogPosting',
-			'@id'              => $current_url . '#article',
-			'headline'         => get_the_title( $post ),
-			'image'            => fernwell_post_schema_image( $post->ID ),
-			'datePublished'    => get_the_date( 'c', $post ),
-			'dateModified'     => wp_date( 'c', fernwell_post_modified_gmt( $post ) ),
-			'author'           => array( '@id' => $base . '#kenneth' ),
-			'publisher'        => array( '@id' => $base . '#org' ),
-			'isPartOf'         => array( '@id' => $answers_url . '#blog' ),
-			'mainEntityOfPage' => array( '@id' => $current_url . '#webpage' ),
-			'wordCount'        => str_word_count( wp_strip_all_tags( strip_shortcodes( $post->post_content ) ) ),
-			'timeRequired'     => 'PT' . fernwell_reading_time( $post ) . 'M',
-			'speakable'        => array(
-				'@type'       => 'SpeakableSpecification',
-				'cssSelector' => array( '.entry-header h1', '.answer-lede' ),
-			),
-			'inLanguage'       => 'en-US',
-		);
-		if ( $abstract ) {
-			$article['description'] = $abstract;
-			$article['abstract']    = $abstract;
-		}
-		$graph[] = $article;
-	}
-
-	$schema = array(
-		'@context' => 'https://schema.org',
-		'@graph'   => $graph,
-	);
-
-	echo '<script type="application/ld+json">' . wp_json_encode( $schema, JSON_UNESCAPED_SLASHES ) . '</script>' . "\n";
-}
-add_action( 'wp_head', 'fernwell_schema' );

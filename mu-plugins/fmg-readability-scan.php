@@ -2,7 +2,7 @@
 /**
  * Plugin Name: FMG AI Legibility & Citability Scanner
  * Description: Deterministic single-URL scan. Reports per-engine eligibility states from each operator's published rules, then scores whether a machine can read the page (Legibility) and whether the page carries what a citation needs (Citability). Shortcode: [fmg_readability_scan]. Logs anonymous scores for the Tools > Scan Scores dataset.
- * Version:     3.0.0
+ * Version:     3.1.0
  * Author:      Fernwell Media Group
  *
  * Drop this file directly into wp-content/mu-plugins/ (no subfolder: mu-plugins
@@ -18,8 +18,6 @@
 
 defined( 'ABSPATH' ) || exit;
 
-/** Email address the results mailto link sends to. */
-const FMG_SCAN_CONTACT = 'hello@fernwellgroup.com';
 
 /** Scans allowed per IP per hour. */
 const FMG_SCAN_RATE_LIMIT = 10;
@@ -85,7 +83,8 @@ add_action(
  * @return WP_REST_Response|WP_Error
  */
 function fmg_scan_handle_request( $request ) {
-	$url = fmg_scan_normalize_url( (string) $request->get_param( 'url' ) );
+	// Parse only: DNS waits until the request has passed the rate limit.
+	$url = fmg_scan_normalize_url( (string) $request->get_param( 'url' ), false );
 	if ( is_wp_error( $url ) ) {
 		return $url;
 	}
@@ -102,6 +101,11 @@ function fmg_scan_handle_request( $request ) {
 	$limited = fmg_scan_check_rate_limit();
 	if ( is_wp_error( $limited ) ) {
 		return $limited;
+	}
+
+	$safe = fmg_scan_host_is_public( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+	if ( is_wp_error( $safe ) ) {
+		return $safe;
 	}
 
 	$result = fmg_scan_run( $url );
@@ -217,7 +221,7 @@ function fmg_scan_log_result( $result ) {
 			'categories'   => wp_json_encode( $categories ),
 			'checks'       => wp_json_encode( $checks ),
 			'eligibility'  => wp_json_encode( array_map( function ( $e ) { return array( $e['key'], $e['state'] ); }, (array) ( $result['eligibility'] ?? array() ) ) ),
-			'states'       => wp_json_encode( $result['states'] ?? array() ),
+			'states'       => wp_json_encode( array_diff_key( (array) ( $result['states'] ?? array() ), array( 'reasons' => true ) ) ), // Reasons can quote page URLs.
 		),
 		array( '%s', '%s', '%d', '%d', '%s', '%s', '%s', '%s' )
 	);
@@ -451,18 +455,34 @@ function fmg_scan_check_rate_limit() {
 
 	$ip  = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : 'unknown';
 	$ip  = (string) apply_filters( 'fmg_scan_client_ip', $ip );
+	// One IPv6 subscriber holds a whole /64, so count the network, not the address;
+	// IPv4-mapped addresses (::ffff:a.b.c.d) are IPv4 and stay per address.
+	if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+		$hex = bin2hex( inet_pton( $ip ) );
+		$ip  = 0 === strpos( $hex, '00000000000000000000ffff' ) ? inet_ntop( hex2bin( substr( $hex, 24 ) ) ) : substr( $hex, 0, 16 ) . '::/64';
+	}
 	$key = 'fmg_rl_' . md5( $ip );
+
+	// A named lock serializes the read and write, so parallel requests from one
+	// address cannot all read the same count and slip past the cap together.
+	global $wpdb;
+	if ( 1 !== (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 5)', $key ) ) ) {
+		return new WP_Error( 'fmg_busy', 'The scanner is busy. Try again in a moment.', array( 'status' => 503 ) );
+	}
 	$hit = (int) get_transient( $key );
+	if ( $hit < FMG_SCAN_RATE_LIMIT ) {
+		set_transient( $key, $hit + 1, HOUR_IN_SECONDS );
+	}
+	$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $key ) );
 
 	if ( $hit >= FMG_SCAN_RATE_LIMIT ) {
 		return new WP_Error(
 			'fmg_rate_limited',
-			'This is a lot of scans from one place. Try again in an hour, or email us and we will run it for you.',
+			'This is a lot of scans from one place. Try again in an hour.',
 			array( 'status' => 429 )
 		);
 	}
 
-	set_transient( $key, $hit + 1, HOUR_IN_SECONDS );
 	return true;
 }
 
@@ -476,10 +496,11 @@ function fmg_scan_check_rate_limit() {
  * Validate and normalize a submitted URL, rejecting anything that could reach internal hosts.
  * Scheme and host are lowercased, the query is kept, the fragment is dropped.
  *
- * @param string $raw Raw user input.
+ * @param string $raw        Raw user input.
+ * @param bool   $check_host Resolve and vet the host; false parses only, with no DNS.
  * @return string|WP_Error
  */
-function fmg_scan_normalize_url( $raw ) {
+function fmg_scan_normalize_url( $raw, $check_host = true ) {
 	$raw = trim( $raw );
 	if ( '' === $raw ) {
 		return new WP_Error( 'fmg_bad_url', 'Enter a website address to scan.', array( 'status' => 400 ) );
@@ -504,7 +525,7 @@ function fmg_scan_normalize_url( $raw ) {
 	}
 
 	$host = strtolower( $parts['host'] );
-	$safe = fmg_scan_host_is_public( $host );
+	$safe = $check_host ? fmg_scan_host_is_public( $host ) : true;
 	if ( is_wp_error( $safe ) ) {
 		return $safe;
 	}
@@ -559,8 +580,75 @@ function fmg_scan_host_is_public( $host ) {
 		}
 	}
 
+	fmg_scan_pinned_ip( $host, $ips[0] );
 	return true;
 }
+
+/**
+ * Remember, or look up, the address a host was validated against.
+ *
+ * @param string      $host Hostname.
+ * @param string|null $ip   Address to record; omit to read.
+ * @return string|null
+ */
+function fmg_scan_pinned_ip( $host, $ip = null ) {
+	static $pins = array();
+	if ( null !== $ip ) {
+		$pins[ $host ] = $ip;
+	}
+	return isset( $pins[ $host ] ) ? $pins[ $host ] : null;
+}
+
+/**
+ * Connect scanner requests to the address that passed validation. Without this,
+ * cURL resolves the host again, and a DNS server that answers public for the
+ * check and private for the connect (rebinding) would reach internal hosts.
+ * A host the scanner never validated is sent to a name that cannot resolve.
+ *
+ * @param resource|CurlHandle $handle cURL handle.
+ * @param array               $args   Request arguments.
+ */
+function fmg_scan_pin_resolve( $handle, $args ) {
+	if ( empty( $args['fmg_scan'] ) ) {
+		return;
+	}
+	$url  = (string) curl_getinfo( $handle, CURLINFO_EFFECTIVE_URL );
+	$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+	if ( '' === $host || filter_var( $host, FILTER_VALIDATE_IP ) ) {
+		return;
+	}
+	$ip = fmg_scan_pinned_ip( $host );
+	if ( null === $ip && true === fmg_scan_host_is_public( $host ) ) {
+		$ip = fmg_scan_pinned_ip( $host );
+	}
+	if ( null === $ip ) {
+		curl_setopt( $handle, CURLOPT_URL, 'http://blocked.invalid/' );
+		return;
+	}
+	$port = (int) wp_parse_url( $url, PHP_URL_PORT );
+	if ( ! $port ) {
+		$port = 'http' === strtolower( (string) wp_parse_url( $url, PHP_URL_SCHEME ) ) ? 80 : 443;
+	}
+	$addr = false !== strpos( $ip, ':' ) ? '[' . $ip . ']' : $ip;
+	curl_setopt( $handle, CURLOPT_RESOLVE, array( $host . ':' . $port . ':' . $addr ) );
+}
+add_action( 'http_api_curl', 'fmg_scan_pin_resolve', 10, 2 );
+
+/**
+ * The pin above exists only on the cURL transport. Where cURL is missing,
+ * refuse scanner requests rather than fetch without it.
+ *
+ * @param false|array|WP_Error $pre  Short-circuit value.
+ * @param array                $args Request arguments.
+ * @return false|array|WP_Error
+ */
+function fmg_scan_require_curl( $pre, $args ) {
+	if ( ! empty( $args['fmg_scan'] ) && ! WpOrg\Requests\Transport\Curl::test() ) {
+		return new WP_Error( 'fmg_no_curl', 'The scanner needs cURL on this server.' );
+	}
+	return $pre;
+}
+add_filter( 'pre_http_request', 'fmg_scan_require_curl', 10, 2 );
 
 /**
  * Ranges the PHP filter flags leave open on older versions: CGNAT, benchmarking,
@@ -639,22 +727,43 @@ function fmg_scan_absolutize( $target, $base ) {
 }
 
 /**
+ * Per-hop timeout: the hop's own ceiling, or whatever remains before the deadline.
+ *
+ * @param int   $ceiling  Seconds one hop may take.
+ * @param float $deadline Wall-clock time (microtime); 0 for none.
+ * @return float Seconds; 0 or less when the deadline has passed.
+ */
+function fmg_scan_hop_timeout( $ceiling, $deadline ) {
+	if ( ! $deadline ) {
+		return $ceiling;
+	}
+	$left = $deadline - microtime( true );
+	return $left < 1 ? 0 : min( $ceiling, $left );
+}
+
+/**
  * Fetch a URL, following redirects one hop at a time and revalidating every hop.
  *
  * @param string $url      Starting URL.
  * @param string $ua       User agent to send.
  * @param int    $max_hops Redirect ceiling (Google follows up to 10).
+ * @param float  $deadline Wall-clock time (microtime) no hop may run past; 0 for none.
  * @return array|WP_Error  array( body, status, headers, header_bytes, final_url, hops, seconds, capped )
  */
-function fmg_scan_fetch( $url, $ua = FMG_SCAN_UA, $max_hops = 10 ) {
+function fmg_scan_fetch( $url, $ua = FMG_SCAN_UA, $max_hops = 10, $deadline = 0 ) {
 	$hops  = 0;
 	$start = microtime( true );
 
 	for ( $i = 0; $i <= $max_hops; $i++ ) {
+		$timeout = fmg_scan_hop_timeout( 12, $deadline );
+		if ( $timeout <= 0 ) {
+			return new WP_Error( 'fmg_timeout', 'This scan ran out of time following the address.', array( 'status' => 504 ) );
+		}
 		$response = wp_remote_get(
 			$url,
 			array(
-				'timeout'             => 12,
+				'fmg_scan'            => true,
+				'timeout'             => $timeout,
 				'redirection'         => 0,
 				'user-agent'          => $ua,
 				'headers'             => array(
@@ -677,7 +786,7 @@ function fmg_scan_fetch( $url, $ua = FMG_SCAN_UA, $max_hops = 10 ) {
 		$status = (int) wp_remote_retrieve_response_code( $response );
 
 		if ( in_array( $status, array( 301, 302, 303, 307, 308 ), true ) ) {
-			$location = wp_remote_retrieve_header( $response, 'location' );
+			$location = fmg_scan_location( $response );
 			if ( empty( $location ) ) {
 				return new WP_Error( 'fmg_redirect_blank', sprintf( 'This address answers with a %d redirect that points nowhere.', $status ), array( 'status' => 400 ) );
 			}
@@ -731,6 +840,15 @@ function fmg_scan_headers_array( $response ) {
 }
 
 /**
+ * The Location header as one string. A repeated header comes back as an
+ * array; the first value is the one browsers follow.
+ */
+function fmg_scan_location( $response ) {
+	$location = wp_remote_retrieve_header( $response, 'location' );
+	return trim( (string) ( is_array( $location ) ? reset( $location ) : $location ) );
+}
+
+/**
  * Approximate size of the response headers in bytes.
  */
 function fmg_scan_header_bytes( $response ) {
@@ -747,26 +865,50 @@ function fmg_scan_header_bytes( $response ) {
  * @param string $url         URL.
  * @param int    $limit       Byte cap.
  * @param int    $redirects   Redirect hops allowed.
+ * @param float  $deadline    Wall-clock time (microtime) no hop may run past; 0 for none.
  * @return array array( status, body, error ) with body '' when absent or HTML.
  */
-function fmg_scan_fetch_text( $url, $limit = 262144, $redirects = 2 ) {
-	$response = wp_remote_get(
-		$url,
-		array(
-			'timeout'             => 8,
-			'redirection'         => $redirects,
-			'user-agent'          => FMG_SCAN_UA,
-			// reject_unsafe_urls also revalidates each followed redirect, so a
-			// robots.txt/llms.txt redirect cannot bounce the fetch to an internal host.
-			'limit_response_size' => $limit,
-			'reject_unsafe_urls'  => true,
-		)
-	);
-
-	if ( is_wp_error( $response ) ) {
-		return array( 'status' => 0, 'body' => '', 'error' => $response->get_error_message() );
+function fmg_scan_fetch_text( $url, $limit = 262144, $redirects = 2, $deadline = 0 ) {
+	// Redirects are followed here, one hop at a time, so every hop passes the
+	// same host validation and address pinning as the page fetch.
+	for ( $i = 0; ; $i++ ) {
+		$timeout = fmg_scan_hop_timeout( 8, $deadline );
+		if ( $timeout <= 0 ) {
+			return array( 'status' => 0, 'body' => '', 'error' => 'timeout' );
+		}
+		$response = wp_remote_get(
+			$url,
+			array(
+				'fmg_scan'            => true,
+				'timeout'             => $timeout,
+				'redirection'         => 0,
+				'user-agent'          => FMG_SCAN_UA,
+				'limit_response_size' => $limit,
+				'reject_unsafe_urls'  => true,
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			return array( 'status' => 0, 'body' => '', 'error' => $response->get_error_message() );
+		}
+		$status = (int) wp_remote_retrieve_response_code( $response );
+		if ( ! in_array( $status, array( 301, 302, 303, 307, 308 ), true ) ) {
+			break;
+		}
+		// Past the hop limit, or a redirect to nowhere or to itself: report it the
+		// way the robots.txt reader expects (status 0, an error naming the redirect).
+		$location = fmg_scan_location( $response );
+		if ( $i >= $redirects || '' === $location ) {
+			return array( 'status' => 0, 'body' => '', 'error' => 'Too many redirects' );
+		}
+		$next = fmg_scan_normalize_url( fmg_scan_absolutize( $location, $url ) );
+		if ( is_wp_error( $next ) ) {
+			return array( 'status' => 0, 'body' => '', 'error' => $next->get_error_message() );
+		}
+		if ( $next === $url ) {
+			return array( 'status' => 0, 'body' => '', 'error' => 'Too many redirects' );
+		}
+		$url = $next;
 	}
-	$status = (int) wp_remote_retrieve_response_code( $response );
 	if ( 200 !== $status ) {
 		return array( 'status' => $status, 'body' => '', 'error' => '' );
 	}
@@ -842,32 +984,38 @@ function fmg_scan_extract_jsonld( $dom ) {
 /**
  * Collect typed objects from a JSON-LD structure, top level first.
  */
-function fmg_scan_collect_nodes( $data, &$nodes, $depth ) {
+function fmg_scan_collect_nodes( $data, &$nodes, $depth, $in = '', $listed = false ) {
 	if ( ! is_array( $data ) || $depth > 6 ) {
 		return;
 	}
 	if ( isset( $data['@graph'] ) && is_array( $data['@graph'] ) ) {
 		foreach ( $data['@graph'] as $item ) {
-			fmg_scan_collect_nodes( $item, $nodes, $depth + 1 );
+			fmg_scan_collect_nodes( $item, $nodes, $depth + 1, $in, $listed );
 		}
 		return;
 	}
 	if ( isset( $data[0] ) ) {
 		foreach ( $data as $item ) {
-			fmg_scan_collect_nodes( $item, $nodes, $depth + 1 );
+			fmg_scan_collect_nodes( $item, $nodes, $depth + 1, $in, $listed || 'itemListElement' === $in || ( '' !== $in && count( $data ) > 1 ) );
 		}
 		return;
 	}
 	if ( isset( $data['@type'] ) ) {
 		$data['@type'] = fmg_scan_short_types( $data['@type'] );
-		$nodes[]       = $data;
+		if ( '' !== $in ) {
+			$data['@nested'] = $in;
+		}
+		if ( $listed ) {
+			$data['@listed'] = true;
+		}
+		$nodes[] = $data;
 	}
 	foreach ( $data as $key => $value ) {
 		if ( '@' === substr( (string) $key, 0, 1 ) || ! is_array( $value ) ) {
 			continue;
 		}
 		if ( isset( $value['@type'] ) || isset( $value[0] ) ) {
-			fmg_scan_collect_nodes( $value, $nodes, $depth + 1 );
+			fmg_scan_collect_nodes( $value, $nodes, $depth + 1, isset( $data['@type'] ) ? (string) $key : $in, $listed );
 		}
 	}
 }
@@ -901,7 +1049,7 @@ function fmg_scan_node_is( $node, $exact, $suffixes = array() ) {
 		}
 		foreach ( $suffixes as $suffix ) {
 			$len = strlen( $suffix );
-			if ( strlen( $type ) > $len && 0 === substr_compare( $type, $suffix, -$len ) ) {
+			if ( strlen( $type ) >= $len && 0 === substr_compare( $type, $suffix, -$len ) ) {
 				return true;
 			}
 		}
@@ -950,6 +1098,24 @@ function fmg_scan_content_types() {
 		'exact'    => array( 'Article', 'NewsArticle', 'BlogPosting', 'ScholarlyArticle', 'TechArticle', 'Report', 'MedicalWebPage', 'HowTo', 'FAQPage', 'QAPage', 'LiveBlogPosting', 'WebPage', 'Product', 'Recipe', 'Dataset', 'Course', 'Event', 'Service', 'CreativeWork', 'VideoObject', 'ProfilePage', 'AboutPage', 'ContactPage', 'CollectionPage', 'ItemPage' ),
 		'suffixes' => array( 'Article', 'Posting', 'Page' ),
 	);
+}
+
+/** Organization node types. */
+function fmg_scan_org_types() {
+	return array(
+		'exact'    => array( 'Organization', 'Corporation', 'NGO', 'Dentist' ),
+		'suffixes' => array( 'Organization', 'Business', 'Store', 'Restaurant', 'Hotel' ),
+	);
+}
+
+/** First local business node. */
+function fmg_scan_local_node( $nodes ) {
+	foreach ( $nodes as $node ) {
+		if ( fmg_scan_node_is( $node, array( 'LocalBusiness', 'Dentist' ), array( 'Business', 'Store', 'Restaurant', 'Hotel' ) ) && ! fmg_scan_node_is( $node, array( 'OnlineStore', 'OnlineBusiness' ) ) ) {
+			return $node;
+		}
+	}
+	return null;
 }
 
 /**
@@ -1066,6 +1232,19 @@ function fmg_scan_overlap( $a, $b ) {
 }
 
 /**
+ * Word overlap of two strings.
+ */
+function fmg_scan_text_overlap( $a, $b ) {
+	$wa = fmg_scan_content_words( $a );
+	$wb = fmg_scan_content_words( $b );
+	if ( ! $wa || ! $wb ) {
+		$wa = array_unique( preg_split( '/[^\p{L}\p{N}]+/u', mb_strtolower( $a ), -1, PREG_SPLIT_NO_EMPTY ) );
+		$wb = array_unique( preg_split( '/[^\p{L}\p{N}]+/u', mb_strtolower( $b ), -1, PREG_SPLIT_NO_EMPTY ) );
+	}
+	return fmg_scan_overlap( $wa, $wb );
+}
+
+/**
  * Split a block of text into sentences.
  */
 function fmg_scan_sentences( $text ) {
@@ -1086,7 +1265,7 @@ function fmg_scan_sentences( $text ) {
 function fmg_scan_registrable( $host ) {
 	static $multi = null;
 	if ( null === $multi ) {
-		$multi = array_flip( explode( ' ', 'co.uk org.uk ac.uk gov.uk me.uk net.uk ltd.uk plc.uk sch.uk nhs.uk police.uk com.au net.au org.au edu.au gov.au asn.au id.au co.nz org.nz net.nz govt.nz ac.nz co.jp or.jp ne.jp ac.jp go.jp ed.jp co.kr or.kr go.kr ac.kr co.za org.za gov.za ac.za com.br org.br gov.br edu.br net.br com.mx org.mx gob.mx edu.mx com.ar gov.ar edu.ar com.cn gov.cn edu.cn org.cn net.cn com.tw org.tw gov.tw edu.tw com.hk gov.hk edu.hk org.hk com.sg gov.sg edu.sg org.sg co.in org.in gov.in ac.in net.in nic.in co.il org.il gov.il ac.il com.tr gov.tr edu.tr org.tr gc.ca on.ca qc.ca bc.ca ab.ca com.ph gov.ph edu.ph co.id go.id ac.id or.id com.my gov.my edu.my org.my com.eg gov.eg edu.eg com.sa gov.sa edu.sa com.pk gov.pk edu.pk com.ng gov.ng edu.ng co.ke go.ke ac.ke com.ua gov.ua edu.ua com.vn gov.vn edu.vn github.io gitlab.io blogspot.com wordpress.com wixsite.com squarespace.com webflow.io netlify.app vercel.app pages.dev herokuapp.com azurewebsites.net cloudfront.net amazonaws.com appspot.com web.app firebaseapp.com substack.com medium.com tumblr.com ghost.io notion.site carrd.co' ) );
+		$multi = array_flip( explode( ' ', 'co.uk org.uk ac.uk gov.uk me.uk net.uk ltd.uk plc.uk sch.uk nhs.uk police.uk com.au net.au org.au edu.au gov.au asn.au id.au co.nz org.nz net.nz govt.nz ac.nz co.jp or.jp ne.jp ac.jp go.jp ed.jp co.kr or.kr go.kr ac.kr co.za org.za gov.za ac.za com.br org.br gov.br edu.br net.br com.mx org.mx gob.mx edu.mx com.ar gov.ar edu.ar com.cn gov.cn edu.cn org.cn net.cn com.tw org.tw gov.tw edu.tw com.hk gov.hk edu.hk org.hk com.sg gov.sg edu.sg org.sg co.in org.in gov.in ac.in net.in nic.in co.il org.il gov.il ac.il com.tr gov.tr edu.tr org.tr gc.ca on.ca qc.ca bc.ca ab.ca gouv.fr com.ph gov.ph edu.ph co.id go.id ac.id or.id com.my gov.my edu.my org.my com.eg gov.eg edu.eg com.sa gov.sa edu.sa com.pk gov.pk edu.pk com.ng gov.ng edu.ng co.ke go.ke ac.ke com.ua gov.ua edu.ua com.vn gov.vn edu.vn github.io gitlab.io blogspot.com wordpress.com wixsite.com squarespace.com webflow.io netlify.app vercel.app pages.dev herokuapp.com azurewebsites.net cloudfront.net amazonaws.com appspot.com web.app firebaseapp.com substack.com medium.com tumblr.com ghost.io notion.site carrd.co' ) );
 	}
 	$host  = strtolower( (string) $host );
 	$parts = explode( '.', $host );
@@ -1432,7 +1611,7 @@ function fmg_scan_detect_app_shell( $html ) {
  */
 function fmg_scan_main_content( $ctx ) {
 	$out = array(
-		'text' => '', 'tokens' => 0, 'body_tokens' => 0, 'body_bytes' => 0, 'region' => 'none', 'region_share' => 0,
+		'text' => '', 'shown' => '', 'tokens' => 0, 'body_tokens' => 0, 'body_bytes' => 0, 'region' => 'none', 'region_share' => 0,
 		'blocks' => array(), 'headings' => array(), 'prose_tokens' => 0, 'hidden_tokens' => 0, 'hidden_share' => 0, 'hidden_present' => false,
 		'nosnippet_tokens' => 0, 'links' => array(), 'lists' => 0, 'tables' => 0, 'images' => 0, 'images_alt' => 0,
 		'time_els' => array(), 'byline' => null, 'tel' => false, 'address_text' => '', 'h1' => '', 'h1_count' => 0, 'question_headings' => 0, 'pdf_links' => 0,
@@ -1454,14 +1633,25 @@ function fmg_scan_main_content( $ctx ) {
 	$body_text          = fmg_scan_node_text( $body );
 	$out['body_tokens'] = fmg_scan_tokens( $body_text );
 	$out['body_bytes']  = strlen( $body_text );
+	$hidden_p = '@hidden or contains(translate(@style, " ", ""), "display:none") or contains(concat(" ", normalize-space(@class), " "), " sr-only ") or contains(concat(" ", normalize-space(@class), " "), " visually-hidden ") or contains(concat(" ", normalize-space(@class), " "), " d-none ") or contains(concat(" ", normalize-space(@class), " "), " hidden ")';
+	foreach ( $xp->query( './/text()[not(ancestor::*[' . $hidden_p . '])] | .//img[not(ancestor-or-self::*[' . $hidden_p . '])]/@alt', $body ) as $node ) {
+		$out['shown'] .= ' ' . trim( $node->nodeValue );
+	}
+	$out['shown'] = trim( preg_replace( '/\s+/u', ' ', $out['shown'] ) );
 
 	// Count H1s across the whole body (the N_h1_count note); the H1 used for
 	// L3_h1_title is chosen region-first once the region is fixed, below.
 	$h1s = $xp->query( '//body//h1' );
 	$out['h1_count'] = $h1s ? $h1s->length : 0;
+	foreach ( $h1s ? $h1s : array() as $h ) {
+		$out['h1'] = fmg_scan_node_text( $h );
+		if ( '' !== $out['h1'] ) {
+			break;
+		}
+	}
 	// tel: links and address hints anywhere in the body (local-business detection).
 	$out['tel'] = $xp->query( '//a[starts-with(translate(@href, "TEL", "tel"), "tel:")]' )->length > 0;
-	if ( preg_match( '/\b\d{1,5}\s+[\p{L}\.]+(?:\s+[\p{L}\.]+){0,3}\s+(street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|court|ct|place|pl|square|sq|parkway|pkwy|highway|hwy|straße|strasse|rue|calle|via)\b/iu', $body_text, $m ) ) {
+	if ( preg_match( '/\b\d{1,5}(?:\s+(?!(?:to|for|with|from|along)\b)[\p{L}\.]+){1,4}\s+(street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|court|ct|place|pl|square|sq|parkway|pkwy|highway|hwy|straße|strasse|rue|calle|via)\b/iu', $body_text, $m ) ) {
 		$out['address_text'] = $m[0];
 	}
 
@@ -1523,20 +1713,20 @@ function fmg_scan_main_content( $ctx ) {
 		}
 	}
 
-	// Region-first H1 for L3_h1_title: the first H1 inside the chosen region,
-	// falling back to the first H1 in the body only when the region has none.
-	$region_h1 = $xp->query( './/h1', $scope );
-	if ( $region_h1 && $region_h1->length ) {
-		$out['h1'] = fmg_scan_node_text( $region_h1->item( 0 ) );
-	} elseif ( $h1s && $h1s->length ) {
-		$out['h1'] = fmg_scan_node_text( $h1s->item( 0 ) );
+	// Region-first H1 for L3_h1_title.
+	foreach ( $xp->query( './/h1', $scope ) as $h ) {
+		$h1_text = fmg_scan_node_text( $h );
+		if ( '' !== $h1_text ) {
+			$out['h1'] = $h1_text;
+			break;
+		}
 	}
 
 	// Hidden text: measure (outermost matches only), then remove the truly hidden
 	// nodes. aria-hidden is excluded: it hides content from assistive technology
 	// only, while the text is rendered on screen and present in the served HTML,
 	// so a non-rendering reader sees it and it is not a legibility defect.
-	$hidden_q = './/*[@hidden or contains(translate(@style, " ", ""), "display:none") or contains(concat(" ", normalize-space(@class), " "), " sr-only ") or contains(concat(" ", normalize-space(@class), " "), " visually-hidden ") or contains(concat(" ", normalize-space(@class), " "), " d-none ") or contains(concat(" ", normalize-space(@class), " "), " hidden ")]';
+	$hidden_q = './/*[' . $hidden_p . ']';
 	$hidden_nodes = array();
 	foreach ( $xp->query( $hidden_q, $scope ) as $node ) {
 		$nested = false;
@@ -1555,7 +1745,7 @@ function fmg_scan_main_content( $ctx ) {
 		$hidden += fmg_scan_tokens( fmg_scan_node_text( $node ) );
 	}
 	$details = 0;
-	foreach ( $xp->query( './/details', $scope ) as $node ) {
+	foreach ( $xp->query( './/details[not(@open)][not(ancestor::details[not(@open)])]', $scope ) as $node ) {
 		$details += fmg_scan_tokens( fmg_scan_node_text( $node ) );
 	}
 	$region_tokens_before = fmg_scan_tokens( fmg_scan_node_text( $scope ) );
@@ -1613,7 +1803,11 @@ function fmg_scan_main_content( $ctx ) {
 		}
 		$tag = strtolower( $el->nodeName );
 		$tc  = fmg_scan_tokens( $btext );
-		$blocks[] = array( 'tag' => $tag, 'text' => $btext, 'tokens' => $tc, 'offset' => $offset, 'prose' => in_array( $tag, $prose, true ) );
+		$cite = '';
+		foreach ( 'blockquote' === $tag ? $xp->query( './/cite | .//footer', $el ) : array() as $c ) {
+			$cite .= ' ' . fmg_scan_node_text( $c );
+		}
+		$blocks[] = array( 'tag' => $tag, 'text' => $btext, 'tokens' => $tc, 'offset' => $offset, 'prose' => in_array( $tag, $prose, true ), 'cite' => $cite );
 		$offset += $tc;
 		if ( in_array( $tag, $prose, true ) ) {
 			$out['prose_tokens'] += $tc;
@@ -1732,18 +1926,21 @@ function fmg_scan_name_shape_ok( $name ) {
 /**
  * Collect machine-readable dates from the content node, meta tags and in-region time elements.
  *
- * @return array array( 'published' => array( source => ts ), 'modified' => array( source => ts ), 'bad' => array( source ) )
+ * @return array array( 'published' => array( source => ts ), 'modified' => array( source => ts ), 'bad' => array( source ), 'all' => array( array( src, ts, day ) ), 'order' => bool )
  */
 function fmg_scan_dates( $ctx ) {
 	$published = array();
 	$modified  = array();
 	$bad       = array();
+	$all       = array();
+	$order     = false;
 	$ct        = fmg_scan_content_types();
 	$seen      = false;
 	foreach ( $ctx['jsonld'] as $node ) {
 		if ( ! fmg_scan_node_is( $node, $ct['exact'], $ct['suffixes'] ) ) {
 			continue;
 		}
+		$own = array();
 		foreach ( array( 'datePublished' => 'published', 'dateModified' => 'modified' ) as $prop => $bucket ) {
 			if ( ! empty( $node[ $prop ] ) && is_string( $node[ $prop ] ) ) {
 				$seen = true;
@@ -1755,7 +1952,14 @@ function fmg_scan_dates( $ctx ) {
 				} else {
 					$modified['schema'] = isset( $modified['schema'] ) ? max( $modified['schema'], $ts ) : $ts;
 				}
+				if ( null !== $ts ) {
+					$own[ $bucket ] = $ts;
+					$all[]           = array( 'src' => 'schema', 'ts' => $ts, 'day' => substr( trim( $node[ $prop ] ), 0, 10 ) );
+				}
 			}
+		}
+		if ( isset( $own['published'], $own['modified'] ) && $own['published'] > $own['modified'] + 60 ) {
+			$order = true;
 		}
 	}
 	foreach ( array( 'article:published_time' => 'published', 'article:modified_time' => 'modified' ) as $key => $bucket ) {
@@ -1769,6 +1973,9 @@ function fmg_scan_dates( $ctx ) {
 			} else {
 				$modified['meta'] = $ts;
 			}
+			if ( null !== $ts ) {
+				$all[] = array( 'src' => 'meta', 'ts' => $ts, 'day' => substr( trim( $v ), 0, 10 ) );
+			}
 		}
 	}
 	foreach ( array( 'citation_publication_date', 'citation_date', 'citation_online_date', 'dc.date', 'dcterms.date', 'dc.date.issued', 'dcterms.issued', 'dcterms.modified' ) as $key ) {
@@ -1779,6 +1986,7 @@ function fmg_scan_dates( $ctx ) {
 				$ts = fmg_scan_parse_iso( $m[1] . '-' . $m[2] . '-' . $m[3] );
 			}
 			if ( null !== $ts ) {
+				$all[] = array( 'src' => 'citation', 'ts' => $ts, 'day' => str_replace( '/', '-', substr( trim( $v ), 0, 10 ) ) );
 				if ( false !== strpos( $key, 'modified' ) ) {
 					$modified['citation'] = $ts;
 				} else {
@@ -1801,11 +2009,12 @@ function fmg_scan_dates( $ctx ) {
 		$ts = fmg_scan_parse_iso( $t['datetime'] );
 		if ( null === $ts ) {
 			$bad[] = 'time datetime "' . $t['datetime'] . '"';
-		} else {
+		} elseif ( $ts <= time() + DAY_IN_SECONDS ) {
+			$all[]            = array( 'src' => 'time', 'ts' => $ts, 'day' => substr( trim( $t['datetime'] ), 0, 10 ) );
 			$modified['time'] = isset( $modified['time'] ) ? max( $modified['time'], $ts ) : $ts;
 		}
 	}
-	return array( 'published' => $published, 'modified' => $modified, 'bad' => $bad );
+	return array( 'published' => $published, 'modified' => $modified, 'bad' => $bad, 'all' => $all, 'order' => $order );
 }
 
 /**
@@ -1827,7 +2036,7 @@ function fmg_scan_page_types( $ctx ) {
 
 	$home  = '/' === $path || '' === $path;
 	$about = (bool) fmg_scan_find_node( $nodes, array( 'AboutPage', 'ContactPage' ) ) || (bool) preg_match( '#/(about|about-us|company|who-we-are|our-team|team|imprint|impressum|contact|contact-us)/?$#', $path );
-	$local = (bool) fmg_scan_find_node( $nodes, array( 'LocalBusiness' ), array( 'Business', 'Store', 'Restaurant', 'Hotel' ) ) || ( $main['tel'] && '' !== $main['address_text'] );
+	$local = (bool) fmg_scan_local_node( $nodes ) || ( $main['tel'] && '' !== $main['address_text'] );
 
 	return array( 'article' => $article, 'qa' => $qa, 'product' => $product, 'home' => $home, 'about' => $about, 'local' => $local );
 }
@@ -1889,6 +2098,7 @@ function fmg_scan_site_identity( $ctx ) {
  */
 function fmg_scan_run( $url ) {
 	$t0           = microtime( true );
+	$deadline     = $t0 + FMG_SCAN_BUDGET;
 	$differential = null;
 	$primary_desc = '';
 
@@ -1901,7 +2111,7 @@ function fmg_scan_run( $url ) {
 	$origin_pre  = ( ! empty( $eparts_pre['scheme'] ) && ! empty( $eparts_pre['host'] ) ) ? $eparts_pre['scheme'] . '://' . $eparts_pre['host'] : '';
 	if ( '' !== $origin_pre ) {
 		$path_pre   = ( isset( $eparts_pre['path'] ) && '' !== $eparts_pre['path'] ? $eparts_pre['path'] : '/' ) . ( isset( $eparts_pre['query'] ) ? '?' . $eparts_pre['query'] : '' );
-		$robots_pre = fmg_scan_fetch_text( $origin_pre . '/robots.txt', 512000, 5 );
+		$robots_pre = fmg_scan_fetch_text( $origin_pre . '/robots.txt', 512000, 5, $deadline );
 		if ( '' !== $robots_pre['body'] ) {
 			$self = fmg_scan_robots_allowed( fmg_scan_robots_parse( $robots_pre['body'] ), 'FernwellReadabilityBot', $path_pre );
 			if ( ! $self['allowed'] ) {
@@ -1910,11 +2120,11 @@ function fmg_scan_run( $url ) {
 		}
 	}
 
-	$page = fmg_scan_fetch( $url );
+	$page = fmg_scan_fetch( $url, FMG_SCAN_UA, 10, $deadline );
 
 	// A dropped connection is retried once before it is read as a refusal.
-	if ( is_wp_error( $page ) && ! in_array( $page->get_error_code(), array( 'fmg_redirects', 'fmg_redirect_loop', 'fmg_redirect_blank', 'fmg_bad_url', 'fmg_bad_host' ), true ) ) {
-		$page = fmg_scan_fetch( $url );
+	if ( is_wp_error( $page ) && ! in_array( $page->get_error_code(), array( 'fmg_redirects', 'fmg_redirect_loop', 'fmg_redirect_blank', 'fmg_bad_url', 'fmg_bad_host', 'fmg_timeout' ), true ) ) {
+		$page = fmg_scan_fetch( $url, FMG_SCAN_UA, 10, $deadline );
 	}
 	if ( is_wp_error( $page ) && in_array( $page->get_error_code(), array( 'fmg_redirects', 'fmg_redirect_loop', 'fmg_redirect_blank', 'fmg_bad_url', 'fmg_bad_host' ), true ) ) {
 		return new WP_Error( 'fmg_unreachable', $page->get_error_message(), array( 'status' => 400 ) );
@@ -1922,7 +2132,7 @@ function fmg_scan_run( $url ) {
 
 	// Wall-clock budget. If the primary fetch alone spent the budget, stop here
 	// rather than stack a browser probe and the optional fetches on top of it.
-	if ( microtime( true ) - $t0 > FMG_SCAN_BUDGET ) {
+	if ( microtime( true ) - $t0 > FMG_SCAN_BUDGET || ( is_wp_error( $page ) && 'fmg_timeout' === $page->get_error_code() ) ) {
 		return new WP_Error( 'fmg_timeout', sprintf( 'This scan passed its %d-second budget before the page finished answering our host. The page may be slow to serve automated readers; try again.', FMG_SCAN_BUDGET ), array( 'status' => 504 ) );
 	}
 
@@ -1932,7 +2142,7 @@ function fmg_scan_run( $url ) {
 	$primary_bad = is_wp_error( $page ) || $page['status'] >= 400 || fmg_scan_page_is_thin( $page );
 	if ( $primary_bad && ( FMG_SCAN_BUDGET - ( microtime( true ) - $t0 ) ) > 15 ) {
 		$primary_desc = is_wp_error( $page ) ? 'no response' : ( $page['status'] >= 400 ? 'HTTP ' . $page['status'] : ( fmg_scan_detect_challenge( $page ) ?: 'a page with almost no text' ) );
-		$alt = fmg_scan_fetch( $url, FMG_SCAN_BROWSER_UA );
+		$alt = fmg_scan_fetch( $url, FMG_SCAN_BROWSER_UA, 10, $deadline );
 		if ( ! is_wp_error( $alt ) && $alt['status'] < 400 && ! fmg_scan_page_is_thin( $alt ) ) {
 			$differential = $primary_desc;
 			$page         = $alt;
@@ -1971,7 +2181,7 @@ function fmg_scan_run( $url ) {
 	$ld     = fmg_scan_extract_jsonld( $dom );
 	// Reuse the robots.txt already read for the self-token check when the final
 	// origin matches the entry origin; otherwise read the final origin's file.
-	$robots = ( null !== $robots_pre && $origin === $origin_pre ) ? $robots_pre : fmg_scan_fetch_text( $origin . '/robots.txt', 512000, 5 );
+	$robots = ( null !== $robots_pre && $origin === $origin_pre ) ? $robots_pre : fmg_scan_fetch_text( $origin . '/robots.txt', 512000, 5, $deadline );
 
 	$ctx = array(
 		'url'          => $final,
@@ -2010,10 +2220,10 @@ function fmg_scan_run( $url ) {
 	$ctx['budget_left']   = FMG_SCAN_BUDGET - ( microtime( true ) - $t0 );
 
 	// Optional fetches only while the budget allows.
-	$ctx['llms']    = $ctx['budget_left'] > 20 ? fmg_scan_fetch_text( $origin . '/llms.txt' ) : array( 'status' => 0, 'body' => '', 'error' => 'skipped' );
+	$ctx['llms']    = $ctx['budget_left'] > 20 ? fmg_scan_fetch_text( $origin . '/llms.txt', 262144, 2, $deadline ) : array( 'status' => 0, 'body' => '', 'error' => 'skipped' );
 	$ctx['sitemap'] = null;
 	if ( empty( $ctx['robots_groups']['sitemaps'] ) && $ctx['budget_left'] > 20 ) {
-		$ctx['sitemap'] = fmg_scan_fetch_text( $origin . '/sitemap.xml', 4096 );
+		$ctx['sitemap'] = fmg_scan_fetch_text( $origin . '/sitemap.xml', 4096, 2, $deadline );
 	}
 
 	$eligibility = fmg_scan_eligibility( $ctx );
@@ -2028,7 +2238,7 @@ function fmg_scan_run( $url ) {
 	);
 	if ( $unscorable ) {
 		$shell = fmg_scan_detect_app_shell( $html );
-		$states['reasons'][] = sprintf( 'Only %d word token(s) of main text in the served HTML%s. A crawler that does not run JavaScript cannot read what is not in the HTML: a December 2024 measurement (Vercel and MERJ) found the non-Google AI crawlers did not render pages, and Anthropic documents that its fetch tool does not run scripts. Google renders JavaScript and may see more.', $ctx['main']['tokens'], $shell ? ' (' . $shell . ' shell)' : '' );
+		$states['reasons'][] = sprintf( 'Only %d word token(s) of main text in the served HTML, hidden elements excluded%s. A crawler that does not run JavaScript cannot read what is not in the HTML: a December 2024 measurement (Vercel and MERJ) found the non-Google AI crawlers did not render pages, and Anthropic documents that its fetch tool does not run scripts. Google renders JavaScript and may see more.', $ctx['main']['tokens'], $shell ? ' (' . $shell . ' shell)' : '' );
 	}
 	if ( '' !== $ctx['challenge'] ) {
 		$states['reasons'][] = 'Our scanner user agent received ' . $ctx['challenge'] . '. Verified engine crawlers may pass; we cannot see that from here.';
@@ -2494,8 +2704,8 @@ function fmg_scan_cluster_text( $ctx ) {
 			'Main text is in the served HTML',
 			$credit,
 			1,
-			'Put the substance in the served HTML. OpenAI, Anthropic, Perplexity and Meta crawlers do not run JavaScript, and Anthropic documents that its fetch tool cannot read JavaScript-rendered pages. Google renders, so this is about every other engine.',
-			$t . ' word token(s) in the main region (' . $main['region'] . ')'
+			'Put the substance in the served HTML as visible text, not in hidden elements or behind JavaScript. OpenAI, Anthropic, Perplexity and Meta crawlers do not run JavaScript, and Anthropic documents that its fetch tool cannot read JavaScript-rendered pages. Google renders, so this is about every other engine.',
+			$t . ' word token(s) in the main region (' . $main['region'] . '), hidden elements excluded' . ( $t < 120 ? '; full credit needs 120' : '' )
 		),
 		fmg_scan_note( 'N_main_region', 'Main region used', 'body minus navigation, header, footer and aside' !== $main['region'], 'Read from ' . $main['region'] . ', holding ' . round( $main['region_share'] * 100 ) . '% of the body text. Google calls semantic HTML a good idea, not a requirement.' ),
 		fmg_scan_note( 'N_text_ratio', 'Text-to-markup ratio', strlen( $ctx['html'] ) > 0 && $main['body_bytes'] / strlen( $ctx['html'] ) >= 0.1, ( strlen( $ctx['html'] ) > 0 ? round( $main['body_bytes'] / strlen( $ctx['html'] ) * 100, 1 ) : 0 ) . '% of the HTML is text. This mostly measures the front-end framework, so it is a note.' ),
@@ -2522,7 +2732,7 @@ function fmg_scan_cluster_extraction( $ctx ) {
 	$pdf_detail = 'No PDF links in the main region';
 	if ( $main['pdf_links'] > 0 ) {
 		$pdf_credit = ( $main['tokens'] < 120 ) ? 0 : 1;
-		$pdf_detail = $main['pdf_links'] . ' PDF link(s); ' . ( $pdf_credit ? 'the page also carries its own HTML text' : 'the page has under 120 words of its own, so the PDF is the content' );
+		$pdf_detail = $main['pdf_links'] . ' PDF link(s); ' . ( $pdf_credit ? 'the page also carries its own HTML text' : 'the page has under 120 words of its own' );
 	}
 
 	$total_bytes = strlen( $ctx['html'] ) + (int) $ctx['header_bytes'];
@@ -2548,9 +2758,9 @@ function fmg_scan_cluster_extraction( $ctx ) {
 	$bytes_detail = number_format( $total_bytes / 1024 ) . ' KB decoded, headers included' . ( $ctx['capped'] ? ' (fetch stopped at the 2 MB cap)' : '' ) . ( isset( $positions['structured data'] ) ? '; last structured data ends at byte ' . number_format( $positions['structured data'] ) : '' ) . ( $late ? '; past the cap: ' . implode( ', ', $late ) : '' );
 
 	$checks = array(
-		fmg_scan_check( 'L2_nosnippet', 'Main text is not excluded by data-nosnippet', $ns_credit, 3, 'Text inside data-nosnippet cannot be quoted or used as AI input by Google. Keep it off the answer-bearing parts of the page.', $main['nosnippet_tokens'] . ' token(s), ' . round( $ns_pct, 1 ) . '% of main text excluded' ),
+		fmg_scan_check( 'L2_nosnippet', 'Main text is not excluded by data-nosnippet', $ns_credit, 3, 'Text inside data-nosnippet cannot be quoted or used as AI input by Google. Keep it off the answer-bearing parts of the page.', $main['nosnippet_tokens'] . ' token(s), ' . ( $ns_pct > 0 && $ns_pct < 0.05 ? 'under 0.1' : round( $ns_pct, 1 ) ) . '% of main text excluded' ),
 		fmg_scan_check( 'L2_hidden', 'Key text is not hidden from non-rendering readers', $hidden_credit, 2, 'Much of the content sits in hidden or collapsed elements. Google reads collapsed content that is in the DOM; Microsoft says AI systems may not. Put the answer in plain view.', $hidden_detail ),
-		fmg_scan_check( 'L2_pdf', 'Core content is HTML, not only a PDF', $pdf_credit, 2, 'Move the substance out of the PDF and into the page. Microsoft asks sites not to rely on PDFs for core information; keep the PDF as a download.', $pdf_detail ),
+		fmg_scan_check( 'L2_pdf', 'Core content is HTML, not only a PDF', $pdf_credit, 2, 'If the PDF holds the substance, move it into the page. Microsoft asks sites not to rely on PDFs for core information; keep the PDF as a download.', $pdf_detail ),
 		fmg_scan_check( 'L2_bytes', 'Under Google\'s 2 MB fetch cap', $bytes_credit, 3, 'Googlebot reads the first 2 MB of a page (uncompressed, headers included) and ignores the rest. Keep the page under the cap; placing the title, canonical, meta robots and structured data high in the document is good practice but only the cap itself is scored.', $bytes_detail ),
 		fmg_scan_note( 'N_alt', 'Images carry alt text', $main['images'] > 0 && $main['images_alt'] === $main['images'], $main['images'] ? $main['images_alt'] . ' of ' . $main['images'] . ' images have alt text (Microsoft: do not put key information only in images)' : 'No images in the main region' ),
 	);
@@ -2560,13 +2770,31 @@ function fmg_scan_cluster_extraction( $ctx ) {
 function fmg_scan_cluster_structure( $ctx ) {
 	$main  = $ctx['main'];
 	$title = fmg_scan_title( $ctx );
+	$full  = $title;
 	$site  = fmg_scan_meta( $ctx, 'og:site_name' );
 	if ( '' !== $site ) {
 		$title = preg_replace( '/\s*[\|\-\x{2013}\x{2014}:\x{00B7}\x{2022}]\s*' . preg_quote( $site, '/' ) . '\s*$/iu', '', $title );
 	}
 	$h1     = $main['h1'];
-	$ov     = fmg_scan_overlap( fmg_scan_content_words( $title ), fmg_scan_content_words( $h1 ) );
+	$ov     = fmg_scan_text_overlap( $title, $h1 );
+	$tail   = '';
+	if ( '' === $site ) {
+		$cut = fmg_scan_text_overlap( preg_replace( '/^(.+)\s+[\|\-\x{2013}\x{2014}:\x{00B7}\x{2022}]\s+.+$/u', '$1', $title ), $h1 );
+		if ( $cut > $ov ) {
+			$ov   = $cut;
+			$tail = ' before its last separator';
+		}
+	}
 	$h1_credit = '' === $h1 ? 0 : ( $ov >= 0.5 ? 1 : ( $ov >= 0.25 ? 0.5 : 0 ) );
+	$h1_fix    = 'Make the H1 say what the title says.';
+	$h1_detail = round( $ov * 100 ) . '% shared content words between the first H1 and the title' . $tail;
+	if ( '' === $h1 ) {
+		$h1_fix    = $main['h1_count'] ? 'Give the H1 text that says what the title says.' : 'Add an H1 that says what the title says.';
+		$h1_detail = $main['h1_count'] ? 'No H1 has text' : 'No H1';
+	} elseif ( '' === $full ) {
+		$h1_fix    = 'Add a title that says what the H1 says.';
+		$h1_detail = 'No title';
+	}
 
 	$levels_credit = null;
 	$skips = 0;
@@ -2610,7 +2838,7 @@ function fmg_scan_cluster_structure( $ctx ) {
 	}
 
 	$checks = array(
-		fmg_scan_check( 'L3_h1_title', 'A top-level heading reflects the title', $h1_credit, 3, 'Make the H1 say what the title says. Microsoft asks for an H1 that matches or closely reflects the page title; Google says headings help and that there is no ideal number of them.', '' === $h1 ? 'No H1' : round( $ov * 100 ) . '% shared content words between the first H1 and the title' ),
+		fmg_scan_check( 'L3_h1_title', 'A top-level heading reflects the title', $h1_credit, 3, $h1_fix . ' Microsoft asks for an H1 that matches or closely reflects the page title; Google says headings help and that there is no ideal number of them.', $h1_detail ),
 		fmg_scan_check( 'L3_levels', 'Heading levels do not skip', $levels_credit, 1, 'Do not jump from an H2 to an H4. The HTML standard makes a skipped level non-conforming; Google says the order does not matter to Search, so this is one point of hygiene.', count( $main['headings'] ) < 2 ? 'Fewer than two headings in the main region' : count( $main['headings'] ) . ' headings, ' . $skips . ' level skip(s)' ),
 		fmg_scan_check( 'L3_meta', 'A meta description is present', '' !== $desc ? 1 : 0, 1, 'Write a meta description. Google uses it sometimes and sets no length limit.', '' !== $desc ? mb_strlen( $desc ) . ' characters' : 'Missing' ),
 		fmg_scan_note( 'N_h1_count', 'Number of H1 elements', 1 === $main['h1_count'], $main['h1_count'] . ' H1 element(s) in the body. The HTML standard allows several; Google is indifferent.' ),
@@ -2625,19 +2853,26 @@ function fmg_scan_cluster_dating( $ctx ) {
 	$dates = $ctx['dates'];
 	$applicable = $ctx['types']['article'] || count( $dates['published'] ) || count( $dates['modified'] ) || count( $dates['bad'] );
 
-	$all_machine = array_merge( $dates['published'], $dates['modified'] );
-	$newest = $all_machine ? max( $all_machine ) : null;
+	$all_machine = $dates['published'] + $dates['modified'];
+	$newest = $all_machine ? max( array_merge( array_values( $dates['published'] ), array_values( $dates['modified'] ) ) ) : null;
 	$now    = time();
+	$newest_day = '';
+	foreach ( $dates['all'] as $e ) {
+		if ( $e['ts'] === $newest ) {
+			$newest_day = $e['day'];
+		}
+	}
 
-	$machine_credit = $applicable ? ( $newest ? 1 : 0 ) : null;
-	$machine_detail = $newest ? 'Newest machine date ' . gmdate( 'Y-m-d', $newest ) . ' from ' . implode( ', ', array_keys( $all_machine ) ) : ( $dates['bad'] ? 'Dates present but not valid ISO 8601: ' . implode( '; ', array_slice( $dates['bad'], 0, 3 ) ) : 'No datePublished, dateModified, article:*_time, citation or time[datetime] date' );
+	$machine_credit = $applicable ? ( null !== $newest ? 1 : 0 ) : null;
+	$machine_detail = null !== $newest ? 'Newest machine date ' . $newest_day . ' from ' . implode( ', ', array_keys( $all_machine ) ) : ( $dates['bad'] ? 'Dates present but not valid ISO 8601: ' . implode( '; ', array_slice( $dates['bad'], 0, 3 ) ) : 'No datePublished, dateModified, article:*_time, citation or time[datetime] date' );
 
 	// Visible labelled date in the main region.
 	$visible_ts = null;
 	$visible_from = '';
 	$visible_detail = 'No labelled visible date';
 	$labels = 'published|posted|updated|last updated|last modified|last reviewed|reviewed|revised|effective(?: date)?|date|veröffentlicht|aktualisiert|publié|mis à jour|publicado|actualizado|pubblicato|aggiornato|gepubliceerd|bijgewerkt';
-	if ( preg_match_all( '/\b(' . $labels . ')\b[:\s]*(on\s+|le\s+|el\s+|am\s+)?([^.;|]{4,40})/iu', $main['text'], $mm, PREG_SET_ORDER ) ) {
+	$ordinal = preg_match( '/^en/i', $ctx['lang'] ?: 'en' ) ? '' : '|(?<=(?<!\d)\d|(?<!\d)\d\d)\.(?=\s\p{L}{3,}\.?\s\d{4})';
+	if ( preg_match_all( '/\b(' . $labels . ')\b[:\s]*(on\s+|le\s+|el\s+|am\s+)?((?:[^.;|]|(?<=\d)\.(?=\d)' . $ordinal . '|(?<=\bjan|\bfeb|\bmar|\bapr|\bjun|\bjul|\baug|\bsep|\boct|\bnov|\bdec|\bokt|\bdez|\bsept|\bjanv)\.(?=\s?\d)){4,40})/iu', $main['text'], $mm, PREG_SET_ORDER ) ) {
 		foreach ( $mm as $m ) {
 			$ts = fmg_scan_parse_visible_date( $m[3], $ctx['lang'] ?: 'en' );
 			if ( null !== $ts ) {
@@ -2652,9 +2887,9 @@ function fmg_scan_cluster_dating( $ctx ) {
 			if ( '' !== $t['text'] ) {
 				$ts = fmg_scan_parse_visible_date( $t['text'], $ctx['lang'] ?: 'en' );
 				if ( null === $ts && preg_match( '/^\d{4}-\d{2}-\d{2}([T\s]|$)/', trim( $t['datetime'] ) ) ) {
-					$ts = fmg_scan_parse_iso( $t['datetime'] );
+					$ts = fmg_scan_parse_iso( substr( trim( $t['datetime'] ), 0, 10 ) );
 				}
-				if ( null !== $ts ) {
+				if ( null !== $ts && $ts <= $now + DAY_IN_SECONDS ) {
 					$visible_ts     = $ts;
 					$visible_from   = 'time';
 					$visible_detail = 'Visible time element: "' . $t['text'] . '"';
@@ -2670,35 +2905,38 @@ function fmg_scan_cluster_dating( $ctx ) {
 	// machine date; a bare time element that supplied both the visible text and
 	// the machine value is one source, so agreement is not computed for it unless
 	// a machine date from a different source (schema, meta, citation) also exists.
-	$independent_machine = $all_machine;
-	if ( 'time' === $visible_from ) {
-		unset( $independent_machine['time'] );
+	$cands = array();
+	foreach ( $dates['all'] as $e ) {
+		if ( 'time' !== $visible_from || 'time' !== $e['src'] ) {
+			$cands[] = $e['day'];
+		}
 	}
+	$cands = array_values( array_unique( $cands ) );
 	$agree_credit = null;
 	$agree_detail = 'Needs both a visible and an independent machine date to compare';
-	if ( null !== $visible_ts && $visible_from && $independent_machine ) {
-		$cands = array_values( $independent_machine );
+	if ( null !== $visible_ts && $visible_from && $cands ) {
 		$diff  = PHP_INT_MAX;
 		foreach ( $cands as $c ) {
-			$diff = min( $diff, abs( $c - $visible_ts ) );
+			$diff = min( $diff, abs( fmg_scan_parse_iso( $c ) - $visible_ts ) );
 		}
 		$agree_credit = $diff <= DAY_IN_SECONDS + 1 ? 1 : 0;
-		$agree_detail = $agree_credit ? 'Visible date matches a machine date' : 'Visible date ' . gmdate( 'Y-m-d', $visible_ts ) . ' does not match any machine date (' . implode( ', ', array_map( function ( $v ) { return gmdate( 'Y-m-d', $v ); }, $cands ) ) . ')';
+		$agree_detail = $agree_credit ? 'Visible date matches a machine date' : 'Visible date ' . gmdate( 'Y-m-d', $visible_ts ) . ' does not match any machine date (' . implode( ', ', array_slice( $cands, 0, 5 ) ) . ')';
 	}
 
 	// Future-date red flag applies to declared publication and modification dates
 	// (schema, meta, citation), not to a bare time element, which may carry an
 	// event or other in-content future date rather than a publication date.
 	$flags = array();
-	foreach ( $all_machine as $src => $ts ) {
-		if ( 'time' === $src ) {
+	foreach ( $dates['all'] as $e ) {
+		if ( 'time' === $e['src'] ) {
 			continue;
 		}
-		if ( $ts > $now + DAY_IN_SECONDS ) {
-			$flags[] = $src . ' date is in the future (' . gmdate( 'Y-m-d', $ts ) . ')';
+		if ( $e['ts'] > $now + DAY_IN_SECONDS ) {
+			$flags[] = $e['src'] . ' date is in the future (' . $e['day'] . ')';
 		}
 	}
-	if ( isset( $dates['published']['schema'], $dates['modified']['schema'] ) && $dates['published']['schema'] > $dates['modified']['schema'] + 60 ) {
+	$flags = array_values( array_unique( $flags ) );
+	if ( $dates['order'] ) {
 		$flags[] = 'datePublished is later than dateModified';
 	}
 	$resp_date = ! empty( $ctx['headers']['date'] ) ? strtotime( $ctx['headers']['date'] ) : $now;
@@ -2714,14 +2952,15 @@ function fmg_scan_cluster_dating( $ctx ) {
 		}
 	}
 	if ( $dates['bad'] ) {
-		$flags[] = 'a date that failed strict ISO 8601 parsing';
+		$flags[] = 'a date that failed strict ISO 8601 parsing: ' . implode( ', ', array_slice( $dates['bad'], 0, 3 ) );
 	}
 	$clean_credit = $applicable ? ( $flags ? 0 : 1 ) : null;
 
 	$age_note = 'No machine date to age';
 	$age_present = false;
-	if ( $newest ) {
+	if ( null !== $newest ) {
 		$days = (int) floor( ( $now - $newest ) / DAY_IN_SECONDS );
+		$days = -1 === $days ? 0 : $days;
 		$age_present = true;
 		$age_note = 'Newest date is ' . $days . ' day(s) old. Age is not scored: the largest study shows citation rates flat from 30 days to 2 years, and Google lists changing a date without changing content as a negative practice.';
 		if ( $ctx['types']['article'] && $days > 730 ) {
@@ -2733,7 +2972,7 @@ function fmg_scan_cluster_dating( $ctx ) {
 		fmg_scan_check( 'L4_machine', 'A valid machine-readable date', $machine_credit, 2, 'Include datePublished and dateModified in the content schema, as full ISO 8601 dates with a time zone. Google names these as inputs to its date estimate.', $machine_detail ),
 		fmg_scan_check( 'L4_visible', 'A date a reader can see, with a label', $visible_credit, 2, 'Show a labelled date (Published, Updated) in the content. Google asks for a visible, labelled date that matches the markup.', $visible_detail ),
 		fmg_scan_check( 'L4_agree', 'The visible date matches the machine date', $agree_credit, 1, 'Make the date readers see and the date in the markup the same date. Google reads several date sources and asks that they agree.', $agree_detail ),
-		fmg_scan_check( 'L4_clean', 'No date red flags', $clean_credit, 1, 'Remove future dates, a datePublished later than dateModified, and modified stamps that change on every request. Google and Bing both list these as practices that make dates untrustworthy.', $flags ? ucfirst( implode( '; ', $flags ) ) : 'No future dates, no per-request stamps, dates in order' ),
+		fmg_scan_check( 'L4_clean', 'No date red flags', $clean_credit, 1, 'Remove future dates, a datePublished later than dateModified, and modified stamps that change on every request. Google and Bing both list these as practices that make dates untrustworthy. Write every date as a valid ISO 8601 value.', $flags ? ucfirst( implode( '; ', $flags ) ) : 'No future dates, no per-request stamps, dates in order' ),
 		fmg_scan_note( 'N_age', 'Age of the newest date', $age_present, $age_note ),
 	);
 	return fmg_scan_cluster( 'dating', 'Dating', 'Whether an engine can tell when this was published or changed, and trust it.', 20, 'High', $checks );
@@ -2755,7 +2994,7 @@ function fmg_scan_cluster_provenance( $ctx ) {
 	$how     = '';
 	$resolve = '';
 	foreach ( $nodes as $node ) {
-		if ( ! fmg_scan_node_is( $node, $ct['exact'], $ct['suffixes'] ) && ! fmg_scan_node_is( $node, array( 'Organization', 'Person' ), array( 'Organization', 'Business' ) ) ) {
+		if ( ! empty( $node['@listed'] ) || ( ! fmg_scan_node_is( $node, $ct['exact'], $ct['suffixes'] ) && ! fmg_scan_node_is( $node, array( 'Organization', 'Person' ), array( 'Organization', 'Business' ) ) ) ) {
 			continue;
 		}
 		foreach ( array( 'author', 'publisher', 'creator' ) as $rel ) {
@@ -2763,7 +3002,8 @@ function fmg_scan_cluster_provenance( $ctx ) {
 				continue;
 			}
 			$who = fmg_scan_resolve_ref( $node[ $rel ], $nodes );
-			$name = is_array( $who ) ? ( $who['name'] ?? '' ) : ( is_string( $node[ $rel ] ) ? $node[ $rel ] : '' );
+			$raw = is_array( $node[ $rel ] ) && isset( $node[ $rel ][0] ) ? $node[ $rel ][0] : $node[ $rel ];
+			$name = is_array( $who ) ? ( $who['name'] ?? '' ) : ( is_string( $raw ) ? $raw : '' );
 			if ( is_string( $name ) && '' !== trim( $name ) && fmg_scan_name_shape_ok( $name ) ) {
 				$named = $name;
 				$how   = 'schema ' . $rel;
@@ -2783,9 +3023,9 @@ function fmg_scan_cluster_provenance( $ctx ) {
 	if ( '' === $named && null !== $main['byline'] ) {
 		$named = $main['byline']['name'];
 		$how   = 'visible ' . $main['byline']['how'];
-		if ( '' !== $main['byline']['link'] && '#' !== $main['byline']['link'] ) {
-			$resolve = 'byline link';
-		}
+	}
+	if ( '' === $resolve && null !== $main['byline'] && '' !== $main['byline']['link'] && '#' !== $main['byline']['link'] ) {
+		$resolve = 'byline link';
 	}
 	if ( '' === $named ) {
 		foreach ( array( 'citation_author', 'author' ) as $key ) {
@@ -2797,11 +3037,38 @@ function fmg_scan_cluster_provenance( $ctx ) {
 			}
 		}
 	}
-	$org = fmg_scan_find_node( $nodes, array( 'Organization', 'WebSite' ), array( 'Organization', 'Business' ) );
+	$ot   = fmg_scan_org_types();
+	$orgs = array( array(), array(), array() );
+	foreach ( $nodes as $node ) {
+		if ( ! fmg_scan_node_is( $node, array_merge( $ot['exact'], array( 'WebSite' ) ), $ot['suffixes'] ) ) {
+			continue;
+		}
+		$h    = is_string( $node['url'] ?? null ) ? (string) wp_parse_url( $node['url'], PHP_URL_HOST ) : '';
+		$mine = '' !== $h && fmg_scan_registrable( $h ) === fmg_scan_registrable( $ctx['host'] );
+		if ( ! isset( $node['@nested'] ) ) {
+			$orgs[ $mine ? 0 : 1 ][] = $node;
+		} elseif ( $mine || in_array( $node['@nested'], array( 'publisher', 'mainEntity', 'provider', 'isPartOf' ), true ) ) {
+			$orgs[2][] = $node;
+		}
+	}
+	$orgs = array_merge( $orgs[0], $orgs[1], $orgs[2] );
+	$org  = $orgs ? $orgs[0] : null;
+	foreach ( $orgs as $node ) {
+		if ( ! empty( $node['name'] ) && is_string( $node['name'] ) ) {
+			$org = $node;
+			break;
+		}
+	}
 	$org_name = $org && ! empty( $org['name'] ) && is_string( $org['name'] ) ? $org['name'] : '';
 	if ( '' === $named && '' !== $org_name ) {
 		$named = $org_name;
 		$how   = 'schema ' . implode( '/', (array) $org['@type'] );
+		foreach ( array( 'url', 'sameAs' ) as $p ) {
+			$v = is_array( $org[ $p ] ?? null ) ? reset( $org[ $p ] ) : ( $org[ $p ] ?? '' );
+			if ( '' === $resolve && is_string( $v ) && preg_match( '#^https?://#i', $v ) && false === strpos( $v, '#' ) && rtrim( $v, '/' ) !== rtrim( $ctx['url'], '/' ) ) {
+				$resolve = implode( '/', (array) $org['@type'] ) . '.' . $p;
+			}
+		}
 	}
 	$ident = fmg_scan_site_identity( $ctx );
 	$site  = $ident['name'];
@@ -2832,6 +3099,7 @@ function fmg_scan_cluster_provenance( $ctx ) {
 	// Identity on home, About and local pages only.
 	$identity_credit = null;
 	$identity_detail = 'Applies to the home page, an About or Contact page, or a local business page';
+	$identity_fix    = 'On the home or About page, give the Organization or WebSite markup the same name the page shows, and keep sameAs to well-formed profile URLs. Google reads the markup name, og:site_name, the title and headings together on the home page.';
 	if ( $ctx['types']['home'] || $ctx['types']['about'] || $ctx['types']['local'] ) {
 		$norm = function ( $s ) {
 			$s = mb_strtolower( trim( (string) $s ) );
@@ -2849,54 +3117,81 @@ function fmg_scan_cluster_provenance( $ctx ) {
 				$vis[] = trim( $n->nodeValue );
 			}
 		}
-		if ( '' !== $org_name ) {
-			$on = $norm( $org_name );
-			foreach ( $vis as $v ) {
-				$vn = $norm( $v );
-				if ( '' !== $on && '' !== $vn && ( false !== strpos( $vn, $on ) || false !== strpos( $on, $vn ) ) ) {
-					$name_ok = true;
-					break;
-				}
+		foreach ( $orgs as $o ) {
+			if ( empty( $o['name'] ) || ! is_string( $o['name'] ) ) {
+				continue;
 			}
-			if ( ! $name_ok && ! empty( $org['alternateName'] ) ) {
-				$an = $norm( is_array( $org['alternateName'] ) ? reset( $org['alternateName'] ) : $org['alternateName'] );
+			foreach ( array( 'name', 'alternateName' ) as $p ) {
+				$on = empty( $o[ $p ] ) ? '' : $norm( is_array( $o[ $p ] ) ? reset( $o[ $p ] ) : $o[ $p ] );
 				foreach ( $vis as $v ) {
 					$vn = $norm( $v );
-					if ( '' !== $an && '' !== $vn && ( false !== strpos( $vn, $an ) || false !== strpos( $an, $vn ) ) ) {
-						$name_ok = true;
-						break;
+					if ( '' !== $on && '' !== $vn && ( false !== strpos( $vn, $on ) || false !== strpos( $on, $vn ) ) ) {
+						$name_ok  = true;
+						$org      = $o;
+						$org_name = $o['name'];
+						break 3;
 					}
 				}
 			}
 		}
-		$same_ok = false;
-		$same_as = array();
-		if ( $org && ! empty( $org['sameAs'] ) ) {
-			$same_as = array_values( array_filter( (array) $org['sameAs'], 'is_string' ) );
+		$same_ok  = false;
+		$same_as  = array();
+		$same_bad = array();
+		$same_src = $org;
+		if ( $org && empty( $org['sameAs'] ) ) {
+			$pub = ! empty( $org['publisher'] ) ? fmg_scan_resolve_ref( $org['publisher'], $nodes ) : null;
+			if ( ! is_array( $pub ) || empty( $pub['sameAs'] ) ) {
+				foreach ( $orgs as $o ) {
+					if ( ! empty( $o['sameAs'] ) ) {
+						$pub = $o;
+						break;
+					}
+				}
+			}
+			if ( is_array( $pub ) && ! empty( $pub['sameAs'] ) ) {
+				$same_src = $pub;
+			}
+		}
+		if ( $same_src && ! empty( $same_src['sameAs'] ) ) {
+			$same_as = array_values( array_filter( (array) $same_src['sameAs'], 'is_string' ) );
 		}
 		if ( $same_as ) {
 			$valid = 0;
 			foreach ( $same_as as $s ) {
 				$h = strtolower( (string) wp_parse_url( $s, PHP_URL_HOST ) );
 				$p = (string) wp_parse_url( $s, PHP_URL_PATH );
-				if ( '' !== $h && preg_match( '#^https?://#i', $s ) && preg_match( '/(linkedin\.com|facebook\.com|instagram\.com|youtube\.com|x\.com|twitter\.com|threads\.net|bsky\.app|tiktok\.com|pinterest\.com|github\.com|crunchbase\.com|wikipedia\.org|wikidata\.org|wikimedia\.org|medium\.com|substack\.com|mastodon\.|glassdoor\.|yelp\.com|trustpilot\.com|g2\.com|capterra\.com|orcid\.org|scholar\.google\.com|researchgate\.net|imdb\.com|apple\.com|play\.google\.com)/', $h ) && strlen( trim( $p, '/' ) ) > 0 ) {
+				if ( '' !== $h && preg_match( '#^https?://#i', $s ) && preg_match( '/(?:^|\.)(linkedin\.com|facebook\.com|instagram\.com|youtube\.com|x\.com|twitter\.com|threads\.net|bsky\.app|tiktok\.com|pinterest\.com|github\.com|crunchbase\.com|wikipedia\.org|wikidata\.org|wikimedia\.org|medium\.com|substack\.com|mastodon\.|glassdoor\.|yelp\.com|trustpilot\.com|g2\.com|capterra\.com|orcid\.org|scholar\.google\.com|researchgate\.net|imdb\.com|apple\.com|play\.google\.com|charitynavigator\.org|propublica\.org|guidestar\.org|candid\.org|charitywatch\.org|charitycommission\.gov\.uk)/', $h ) && strlen( trim( $p, '/' ) ) > 0 ) {
 					$valid++;
+				} else {
+					$same_bad[] = $s;
 				}
 			}
 			$same_ok = $valid === count( $same_as );
 		}
 		$local_ok = false;
-		if ( $ctx['types']['local'] ) {
-			$lb = fmg_scan_find_node( $nodes, array( 'LocalBusiness' ), array( 'Business', 'Store', 'Restaurant', 'Hotel' ) );
-			if ( $lb && ! empty( $lb['address'] ) && $main['tel'] && '' !== $main['address_text'] ) {
-				$addr = is_array( $lb['address'] ) ? ( $lb['address']['streetAddress'] ?? '' ) : (string) $lb['address'];
-				$local_ok = '' !== $addr && false !== mb_stripos( $main['address_text'] . ' ' . $main['text'], mb_substr( (string) $addr, 0, 12 ) );
-			}
+		$lb       = $ctx['types']['local'] ? fmg_scan_local_node( $nodes ) : null;
+		if ( $lb && ! empty( $lb['address'] ) ) {
+			$addr = is_array( $lb['address'] ) ? ( $lb['address']['streetAddress'] ?? '' ) : (string) $lb['address'];
+			$addr = is_array( $addr ) ? reset( $addr ) : $addr;
+			$local_ok = '' !== $addr && false !== mb_stripos( $main['address_text'] . ' ' . $main['text'] . ' ' . fmg_scan_quick_text( $ctx['html'] ), mb_substr( (string) $addr, 0, 12 ) );
 		}
 		$identity_credit = ( $name_ok ? 0.5 : 0 ) + ( ( $same_ok || $local_ok ) ? 0.5 : 0 );
+		$where    = $ctx['types']['home'] || $ctx['types']['about'] ? 'On the home or About page' : 'On this page';
+		$addr_fix = $lb && ! $local_ok ? ', or make the LocalBusiness streetAddress match the address the page shows' : '';
+		if ( $name_ok && ! ( $same_ok || $local_ok ) ) {
+			$identity_fix = $same_as
+				? $where . ', keep sameAs in the Organization markup to well-formed profile URLs on a recognized host' . $addr_fix . '.'
+				: $where . ', add sameAs to the Organization markup, pointing to well-formed profile URLs' . $addr_fix . '.';
+		} elseif ( ! $name_ok && ( $same_ok || $local_ok ) ) {
+			$identity_fix = $where . ', give the Organization or WebSite markup the same name the page shows. Google reads the markup name, og:site_name, the title and headings together on the home page.';
+		} elseif ( ! $name_ok && ! $same_as ) {
+			$identity_fix = $where . ', give the Organization or WebSite markup the same name the page shows, and add sameAs pointing to well-formed profile URLs' . $addr_fix . '. Google reads the markup name, og:site_name, the title and headings together on the home page.';
+		} elseif ( ! $name_ok ) {
+			$identity_fix = $where . ', give the Organization or WebSite markup the same name the page shows, and keep sameAs to well-formed profile URLs on a recognized host' . $addr_fix . '. Google reads the markup name, og:site_name, the title and headings together on the home page.';
+		}
 		$identity_detail = ( '' !== $org_name ? 'Markup name "' . $org_name . '"' . ( $name_ok ? ' matches' : ' does not match' ) . ' the visible site name' : 'No Organization or WebSite name in markup' )
-			. '; sameAs: ' . ( $same_as ? count( $same_as ) . ' link(s), ' . ( $same_ok ? 'all well-formed profile URLs' : 'not all well-formed profile URLs' ) : 'none' )
-			. ( $ctx['types']['local'] ? '; local address ' . ( $local_ok ? 'matches the markup' : 'not matched to LocalBusiness markup' ) : '' );
+			. '; sameAs: ' . ( $same_as ? count( $same_as ) . ' link(s), ' . ( $same_ok ? 'all well-formed profile URLs' : 'not all well-formed profile URLs on a recognized host: ' . implode( ', ', array_slice( $same_bad, 0, 3 ) ) ) : 'none' )
+			. ( $lb ? '; local address ' . ( $local_ok ? 'matches the markup' : 'not matched to LocalBusiness markup' ) : '' );
 	}
 
 	$reviewed = false;
@@ -2936,20 +3231,23 @@ function fmg_scan_cluster_provenance( $ctx ) {
 
 	// Schema/visible agreement: names, headline, author, dates in markup that do not appear on the page.
 	$invisible = array();
-	$page_text = mb_strtolower( $main['text'] . ' ' . fmg_scan_title( $ctx ) );
+	$flat = function ( $s ) {
+		return mb_strtolower( (string) preg_replace( array( '/[\x{2018}\x{2019}]/u', '/[\x{201C}\x{201D}]/u', '/[\x{2010}-\x{2015}]/u' ), array( "'", '"', '-' ), $s ) );
+	};
+	$page_text = $flat( $main['text'] . ' ' . $main['shown'] . ' ' . fmg_scan_title( $ctx ) );
 	foreach ( $nodes as $node ) {
 		if ( ! fmg_scan_node_is( $node, $ct['exact'], $ct['suffixes'] ) ) {
 			continue;
 		}
 		foreach ( array( 'headline', 'name' ) as $p ) {
-			if ( ! empty( $node[ $p ] ) && is_string( $node[ $p ] ) && mb_strlen( $node[ $p ] ) >= 8 && false === mb_stripos( $page_text, mb_strtolower( mb_substr( $node[ $p ], 0, 40 ) ) ) ) {
+			if ( ! empty( $node[ $p ] ) && is_string( $node[ $p ] ) && mb_strlen( $node[ $p ] ) >= 8 && false === mb_stripos( $page_text, $flat( mb_substr( $node[ $p ], 0, 40 ) ) ) ) {
 				$invisible[] = $p . ' "' . mb_substr( $node[ $p ], 0, 40 ) . '"';
 			}
 		}
 		if ( ! empty( $node['author'] ) ) {
 			$who = fmg_scan_resolve_ref( $node['author'], $nodes );
 			$nm  = is_array( $who ) ? ( $who['name'] ?? '' ) : '';
-			if ( is_string( $nm ) && '' !== $nm && false === mb_stripos( $page_text, mb_strtolower( $nm ) ) ) {
+			if ( is_string( $nm ) && '' !== $nm && false === mb_stripos( $page_text, $flat( $nm ) ) ) {
 				$invisible[] = 'author "' . $nm . '"';
 			}
 		}
@@ -2958,10 +3256,10 @@ function fmg_scan_cluster_provenance( $ctx ) {
 	$checks = array(
 		fmg_scan_check( 'C1_named', 'A person or organization is named as responsible', '' !== $named ? 1 : 0, 5, 'Name who stands behind the page: a person in a byline and in the schema author, or the organization as author or publisher. Google documents Person and Organization authorship; its raters look for who is responsible. A person and an organization earn the same credit.', '' !== $named ? '"' . $named . '" via ' . $how : 'No author, publisher, organization, or site name found' ),
 		fmg_scan_check( 'C1_resolves', 'The responsible party leads somewhere', '' !== $resolve ? 1 : 0, 3, 'Link the author to a profile (author.url or sameAs in the schema, a linked byline, or ProfilePage markup), or link an About or Contact page. Google reads author.url and sameAs to disambiguate authors and asks whether bylines lead to more about the author.', '' !== $resolve ? 'Via ' . $resolve : 'No author link, profile page, or About/Contact link' ),
-		fmg_scan_check( 'C1_identity', 'Site identity is consistent (home, About and local pages)', $identity_credit, 2, 'On the home or About page, give the Organization or WebSite markup the same name the page shows, and keep sameAs to well-formed profile URLs. Google reads the markup name, og:site_name, the title and headings together on the home page.', $identity_detail ),
+		fmg_scan_check( 'C1_identity', 'Site identity is consistent (home, About and local pages)', $identity_credit, 2, $identity_fix, $identity_detail ),
 		fmg_scan_note( 'N_credentials', 'Credentials or review markup', $reviewed || $cred || $cred_text, ( $reviewed ? 'reviewedBy, lastReviewed, or MedicalWebPage present' : '' ) . ( $cred ? ( $reviewed ? '; ' : '' ) . 'jobTitle or hasCredential present' : '' ) . ( $cred_text ? ( ( $reviewed || $cred ) ? '; ' : '' ) . 'credential or review wording after a personal name' : '' ) . ( ( $reviewed || $cred || $cred_text ) ? '. No engine documents using these.' : 'None. No engine documents using these.' ) ),
 		fmg_scan_note( 'N_ids_sameas', 'Entity graph and sameAs', $refs > 0, $ids . ' node id(s), ' . $refs . ' cross-reference(s). Graph plumbing is undocumented by every engine and is a note.' ),
-		fmg_scan_note( 'N_schema_visible', 'Structured data matches the visible text', count( $nodes ) > 0 && empty( $invisible ), $nodes ? ( $invisible ? 'In markup but not on the page: ' . implode( '; ', array_slice( $invisible, 0, 3 ) ) . '. Google: structured data must match the visible text.' : 'Marked-up names, headline and author appear on the page' ) : 'No JSON-LD on the page' ),
+		fmg_scan_note( 'N_schema_visible', 'Structured data matches the visible text', count( $nodes ) > 0 && empty( $invisible ), $nodes ? ( $invisible ? 'In markup but not on the page: ' . implode( '; ', array_slice( $invisible, 0, 3 ) ) . '. Google: structured data must match the visible text.' : 'Marked-up names, headline and author appear on the page' ) : ( $ctx['jsonld_errors'] ? 'The JSON-LD on the page does not parse' : 'No JSON-LD on the page' ) ),
 		fmg_scan_note( 'N_schema_parse', 'JSON-LD parses', count( $nodes ) > 0 && 0 === $ctx['jsonld_errors'], $ctx['jsonld_errors'] ? $ctx['jsonld_errors'] . ' JSON-LD block(s) failed to parse' : ( $nodes ? count( $nodes ) . ' node(s) parsed' : 'No JSON-LD' ) ),
 	);
 	return fmg_scan_cluster( 'provenance', 'Provenance', 'Whether a citation has a name to credit and a way to check it.', 50, 'High', $checks );
@@ -2973,18 +3271,40 @@ function fmg_scan_cluster_verifiability( $ctx ) {
 
 	$origin_reg = fmg_scan_registrable( $ctx['host'] );
 	$own_hosts  = array( $origin_reg );
-	$org = fmg_scan_find_node( $ctx['jsonld'], array( 'Organization', 'WebSite' ), array( 'Organization', 'Business' ) );
-	if ( $org ) {
-		foreach ( array_merge( (array) ( $org['url'] ?? array() ), (array) ( $org['sameAs'] ?? array() ) ) as $u ) {
-			if ( is_string( $u ) ) {
-				$h = (string) wp_parse_url( $u, PHP_URL_HOST );
-				if ( '' !== $h ) {
-					$own_hosts[] = fmg_scan_registrable( $h );
-				}
+	$own_pages  = array();
+	$ot         = fmg_scan_org_types();
+	$orgs       = array();
+	$home       = false;
+	foreach ( $ctx['jsonld'] as $org ) {
+		if ( ! fmg_scan_node_is( $org, array_merge( $ot['exact'], array( 'WebSite' ) ), $ot['suffixes'] ) ) {
+			continue;
+		}
+		$hosts = array();
+		foreach ( (array) ( $org['url'] ?? array() ) as $u ) {
+			$h = is_string( $u ) ? (string) wp_parse_url( $u, PHP_URL_HOST ) : '';
+			if ( '' !== $h ) {
+				$hosts[] = fmg_scan_registrable( $h );
+			}
+		}
+		$orgs[] = array( $org, $hosts );
+		$home   = $home || in_array( $origin_reg, $hosts, true );
+	}
+	foreach ( $orgs as $i => $o ) {
+		list( $org, $hosts ) = $o;
+		if ( ! in_array( $origin_reg, $hosts, true ) && ( isset( $org['@nested'] ) ? 'publisher' !== $org['@nested'] : (bool) $hosts ) ) {
+			if ( $home || $i > 0 || isset( $org['@nested'] ) ) {
+				continue;
+			}
+			$own_hosts = array_merge( $own_hosts, $hosts );
+		}
+		foreach ( (array) ( $org['sameAs'] ?? array() ) as $u ) {
+			$h = is_string( $u ) ? strtolower( (string) wp_parse_url( $u, PHP_URL_HOST ) ) : '';
+			$p = is_string( $u ) ? strtolower( trim( (string) wp_parse_url( $u, PHP_URL_PATH ), '/' ) ) : '';
+			if ( '' !== $h && '' !== $p ) {
+				$own_pages[] = preg_replace( '/^www\./', '', $h ) . '/' . $p . '/';
 			}
 		}
 	}
-	$brand = preg_replace( '/\..*$/', '', $origin_reg );
 	$noncitation = '/(^|\.)(facebook|fb|twitter|x|linkedin|instagram|youtube|youtu|pinterest|tiktok|reddit|threads|whatsapp|bsky|mastodon|t|bit|goo|tinyurl|ow|buff|lnkd|fonts\.googleapis|fonts\.gstatic|gstatic|googletagmanager|google-analytics|doubleclick|gravatar|jsdelivr|unpkg|cloudfront|maps\.google|docs\.google|drive\.google|amzn|amazon)\.(com|co|net|org|be|ly|gl|io|me|to|app|social)$/i';
 	$domains = array();
 	$classes = array();
@@ -2997,8 +3317,15 @@ function fmg_scan_cluster_verifiability( $ctx ) {
 		if ( '' === $host ) {
 			continue;
 		}
-		$reg = fmg_scan_registrable( $host );
-		if ( in_array( $reg, $own_hosts, true ) || ( strlen( $brand ) >= 5 && false !== strpos( $reg, $brand ) ) ) {
+		$reg  = fmg_scan_registrable( $host );
+		$page = preg_replace( '/^www\./', '', $host ) . '/' . strtolower( trim( (string) wp_parse_url( $href, PHP_URL_PATH ), '/' ) ) . '/';
+		$own  = in_array( $reg, $own_hosts, true );
+		foreach ( $own_pages as $op ) {
+			if ( 0 === strpos( $page, $op ) ) {
+				$own = true;
+			}
+		}
+		if ( $own ) {
 			continue;
 		}
 		if ( preg_match( $noncitation, $host ) || preg_match( '/[?&](tag|ref|affiliate|aff|utm_campaign)=/i', $href ) ) {
@@ -3033,9 +3360,13 @@ function fmg_scan_cluster_verifiability( $ctx ) {
 	}
 	$quotes = 0;
 	$attributed = 0;
+	$speaker = '/([\p{Lu}][\p{L}\'\-\.]+(?:\s+[\p{Lu}][\p{L}\'\-\.]+)*)\s*,?\s*(said|says|wrote|writes|told|explained|explains)\b|\b(said|says|wrote|writes|told|according to)\s+(Dr\.?\s+|Prof\.?\s+)?[\p{Lu}][\p{L}\'\-\.]+/u';
 	foreach ( $main['blocks'] as $b ) {
 		if ( 'blockquote' === $b['tag'] ) {
 			$quotes++;
+			if ( preg_match( '/\p{Lu}\p{L}+/u', $b['cite'] ) || preg_match( $speaker, mb_substr( $b['text'], -60 ) ) ) {
+				$attributed++;
+			}
 			continue;
 		}
 		if ( preg_match_all( '/[\x{201C}"\x{00AB}\x{201E}\x{300C}]([^\x{201D}"\x{00BB}\x{300D}]{25,400})[\x{201D}"\x{00BB}\x{300D}]/u', $b['text'], $m, PREG_OFFSET_CAPTURE ) ) {
@@ -3045,7 +3376,7 @@ function fmg_scan_cluster_verifiability( $ctx ) {
 				}
 				$quotes++;
 				$window = mb_substr( $b['text'], max( 0, mb_strlen( substr( $b['text'], 0, $q[1] ) ) - 80 ), mb_strlen( $q[0] ) + 160 );
-				if ( preg_match( '/([\p{Lu}][\p{L}\'\-\.]+(?:\s+[\p{Lu}][\p{L}\'\-\.]+)*)\s*,?\s*(said|says|wrote|writes|told|explained|explains)\b|\b(said|says|wrote|writes|told|according to)\s+(Dr\.?\s+|Prof\.?\s+)?[\p{Lu}][\p{L}\'\-\.]+/u', $window ) ) {
+				if ( preg_match( $speaker, $window ) ) {
 					$attributed++;
 				}
 			}
@@ -3053,11 +3384,11 @@ function fmg_scan_cluster_verifiability( $ctx ) {
 	}
 
 	$checks = array(
-		fmg_scan_check( 'C2_sources', 'Claims are backed by external sources a reader can check', $credit, 1, 'Link the specific pages your claims rest on, at two or more outside sources. This is reader verifiability; the evidence that outbound links raise AI citations is contested, so it counts only on informational pages and lightly.', $applicable ? $n . ' external domain(s) cited to a specific page' . ( $classes ? '; ' . count( $classes ) . ' primary or institutional (DOI, government, academic, standards)' : '' ) : 'Applies to informational (article-like) pages' ),
+		fmg_scan_check( 'C2_sources', 'Claims are backed by external sources a reader can check', $credit, 1, 'Link the specific pages your claims rest on, at two or more outside domains. This is reader verifiability; the evidence that outbound links raise AI citations is contested, so it counts only on pages the scan reads as an article.', $applicable ? $n . ' external domain(s) cited to a specific page' . ( $classes ? '; ' . count( $classes ) . ' primary or institutional (DOI, government, academic, standards)' : '' ) : 'Applies to pages the scan reads as an article' ),
 		fmg_scan_note( 'N_specificity', 'Numeric facts inside sentences', $stats > 0, $stats . ' number(s) in sentences, excluding years, dates, phone numbers, part numbers and bracketed markers. Not scored: the 2026 replication on modern engines finds no lift, and the count is easy to inflate.' ),
 		fmg_scan_note( 'N_quotes', 'Attributed quotations', $attributed > 0, $quotes . ' quotation(s), ' . $attributed . ' with a named speaker. Not scored: genre-bound, and the 2026 replication finds no lift.' ),
 	);
-	return fmg_scan_cluster( 'verifiability', 'Verifiability', 'On informational pages, whether a reader can check the claims.', 25, 'Low', $checks );
+	return fmg_scan_cluster( 'verifiability', 'Verifiability', 'On pages the scan reads as an article, whether a reader can check the claims.', 25, 'Low', $checks );
 }
 
 function fmg_scan_cluster_answer( $ctx ) {
@@ -3067,28 +3398,39 @@ function fmg_scan_cluster_answer( $ctx ) {
 
 	$lede = null;
 	$after_h1 = false;
+	$short = 0;
 	foreach ( $main['blocks'] as $b ) {
 		if ( 'h1' === $b['tag'] ) {
 			$after_h1 = true;
 			continue;
 		}
-		if ( ! $b['prose'] ) {
+		if ( ! $b['prose'] || ( $lede && 'p' !== $b['tag'] ) ) {
 			continue;
 		}
 		if ( $b['tokens'] >= 25 ) {
-			$depth = $b['offset'] / $total;
-			if ( ( $after_h1 || '' === $main['h1'] ) && $b['offset'] <= 60 ) {
-				$depth = 0;
+			$at     = strpos( $main['text'], $b['text'] );
+			$offset = false === $at ? $b['offset'] : fmg_scan_tokens( substr( $main['text'], 0, $at ) );
+			$top    = ( $after_h1 || '' === $main['h1'] ) && $offset <= 60;
+			$depth  = $top ? 0 : $offset / $total;
+			if ( $lede && ( ( $depth <= 0.10 ) !== ( $lede['depth'] <= 0.10 ) || ( $depth <= 0.30 ) !== ( $lede['depth'] <= 0.30 ) ) ) {
+				break;
 			}
-			$lede = array( 'text' => $b['text'], 'tokens' => $b['tokens'], 'depth' => $depth );
-			break;
+			$cut    = preg_replace( '/^["\x{201C}\x{00AB}\x{201E}]+/u', '', $b['text'] );
+			$cut    = mb_strlen( $cut ) > 40 ? rtrim( preg_replace( '/(?<=.{20})\s+\S*$/u', '', mb_substr( $cut, 0, 41 ) ), '.,;: ' ) . '...' : $cut;
+			$lede   = array( 'text' => $b['text'], 'tokens' => $b['tokens'], 'depth' => $depth, 'top' => $top, 'kind' => 'p' === $b['tag'] ? 'paragraph' : $b['tag'] . ' element', 'quote' => '"' . $cut . '"', 'short' => $short );
+			if ( 'p' === $b['tag'] ) {
+				break;
+			}
+			continue;
 		}
+		$short++;
 	}
+	$short = $lede ? $lede['short'] : 0;
 	$pos_credit = null;
 	$pos_detail = 'Applies to article-like and question-and-answer pages';
 	if ( $applicable ) {
 		$pos_credit = $lede ? ( $lede['depth'] <= 0.10 ? 1 : ( $lede['depth'] <= 0.30 ? 0.5 : 0 ) ) : 0;
-		$pos_detail = $lede ? 'First 25+ word paragraph starts ' . round( $lede['depth'] * 100 ) . '% into the main text' : 'No paragraph of 25 or more words';
+		$pos_detail = $lede ? 'First 25+ word ' . $lede['kind'] . ', ' . $lede['quote'] . ', starts ' . ( $lede['top'] ? 'in the first 60 word tokens of' : ceil( round( $lede['depth'] * 1000, 6 ) ) / 10 . '% into' ) . ' the main text' . ( $short ? '; ' . $short . ' shorter paragraph(s) above it not tested' : '' ) : 'No paragraph of 25 or more words';
 	}
 
 	$title = fmg_scan_title( $ctx );
@@ -3103,18 +3445,35 @@ function fmg_scan_cluster_answer( $ctx ) {
 		if ( $lede ) {
 			$lw    = fmg_scan_content_words( $lede['text'] );
 			$hit   = count( array_intersect( $lw, $terms ) );
-			$sized = $lede['tokens'] >= 25 && $lede['tokens'] <= 150;
-			$stuff = false;
-			foreach ( $terms as $t ) {
-				if ( strlen( $t ) >= 4 && preg_match_all( '/\b' . preg_quote( $t, '/' ) . '/iu', mb_strtolower( $lede['text'] ) ) > 3 ) {
-					$stuff = true;
+			foreach ( array( '\x{30A0}', '\x{3040}' ) as $kana ) {
+				if ( 0 === $hit && preg_match_all( '/[\x{4E00}-\x{9FFF}\x{3400}-\x{4DBF}\x{F900}-\x{FAFF}' . $kana . '-\x{30FF}\x{AC00}-\x{D7AF}]{2,}/u', $title . ' ' . $main['h1'], $cjk ) ) {
+					foreach ( array_unique( $cjk[0] ) as $run ) {
+						for ( $i = 0; $i < mb_strlen( $run ) - 1; $i++ ) {
+							$gram = mb_substr( $run, $i, preg_match( '/^[\x{3040}-\x{309F}]{2}/u', mb_substr( $run, $i, 2 ) ) ? 4 : 2 );
+							if ( mb_strlen( $gram ) > 1 && ( 4 === mb_strlen( $gram ) || ! preg_match( '/^[\x{3040}-\x{309F}]+$/u', $gram ) ) && false !== mb_strpos( $lede['text'], $gram ) ) {
+								$hit++;
+								break;
+							}
+						}
+					}
 				}
 			}
-			$topic_credit = $stuff ? 0 : ( ( $hit > 0 ? 0.5 : 0 ) + ( $sized ? 0.5 : 0 ) );
-			$topic_detail = $stuff ? 'A title term is repeated more than three times in the opening paragraph' : ( $hit . ' topic term(s) from the title or H1; ' . $lede['tokens'] . ' words' . ( $sized ? '' : ' (25 to 150 stands alone best)' ) );
+			$sized = $lede['tokens'] >= 25 && $lede['tokens'] <= 150;
+			$stuff = '';
+			$fold  = function ( $w ) {
+				return preg_replace( array( '/(ss|i)es$/', '/([^s])s$/' ), '$1', $w );
+			};
+			$uses  = array_count_values( array_map( $fold, preg_split( '/[^\p{L}\p{N}]+/u', mb_strtolower( $lede['text'] ), -1, PREG_SPLIT_NO_EMPTY ) ) );
+			foreach ( preg_split( '/[^\p{L}\p{N}]+/u', mb_strtolower( $title . ' ' . $main['h1'] ), -1, PREG_SPLIT_NO_EMPTY ) as $t ) {
+				if ( ( $uses[ $fold( $t ) ] ?? 0 ) > 3 && strlen( implode( '', fmg_scan_content_words( $t ) ) ) >= 4 ) {
+					$stuff = $t;
+				}
+			}
+			$topic_credit = '' !== $stuff ? 0 : ( ( $hit > 0 ? 0.5 : 0 ) + ( $sized ? 0.5 : 0 ) );
+			$topic_detail = '' !== $stuff ? 'The title term "' . $stuff . '" is repeated more than three times in the opening paragraph' : ( $hit . ' topic term(s) from the title or H1 in the first 25+ word ' . $lede['kind'] . ', ' . $lede['quote'] . '; ' . $lede['tokens'] . ' words' . ( $sized ? '' : ' (25 to 150 stands alone best)' ) );
 		} else {
 			$topic_credit = 0;
-			$topic_detail = 'No opening paragraph to test';
+			$topic_detail = 'No paragraph of 25 or more words to test';
 		}
 	}
 
@@ -3163,8 +3522,8 @@ function fmg_scan_cluster_answer( $ctx ) {
 	$promo  = preg_match_all( '/\b(world[- ]class|award[- ]winning|cutting[- ]edge|revolutionary|unmatched|unrivaled|unparalleled|industry[- ]leading|state[- ]of[- ]the[- ]art|game[- ]changing|second to none|number one)\b/iu', $main['text'] );
 
 	$checks = array(
-		fmg_scan_check( 'C3_position', 'A substantive paragraph opens the content', $pos_credit, 3, 'Open with a paragraph that answers the page\'s question. In ChatGPT data, 44% of cited passages come from the first 30% of a page; Google says no special writing style is needed, so this is low weight.', $pos_detail ),
-		fmg_scan_check( 'C3_topic', 'The opening paragraph names the topic and stands on its own', $topic_credit, 2, 'Use the words of the title or H1 in the first paragraph, once, and keep it between 25 and 150 words. Controlled tests find a source that contains the query terms is far more likely to be cited; repeating them is penalized.', $topic_detail ),
+		fmg_scan_check( 'C3_position', 'A substantive paragraph opens the content', $pos_credit, 3, 'Open with a paragraph of 25 or more words that answers the page\'s question. It earns full credit when it starts in the first 10% of the main text and half credit up to 30%. In ChatGPT data, 44% of cited passages come from the first 30% of a page; Google says no special writing style is needed, so this is low weight.', $pos_detail ),
+		fmg_scan_check( 'C3_topic', 'The opening paragraph names the topic and stands on its own', $topic_credit, 2, 'Use the words of the title or H1 in the first paragraph, each no more than three times, and keep it between 25 and 150 words. Controlled tests find a source that contains the query terms is far more likely to be cited; repeating them is penalized.', $topic_detail ),
 		fmg_scan_note( 'N_definition', 'A definition or direct claim about the topic early', $def, $def ? 'Found in the first 30% of the main text' : 'None found in the first 30%. Not scored: single-engine observational evidence.' ),
 		fmg_scan_note( 'N_sentences', 'Sentence length and reading grade', $median > 0 && $median <= 25, $lengths ? 'Median ' . round( $median ) . ' words per sentence' . ( null !== $grade ? ', Flesch-Kincaid grade ' . round( $grade, 1 ) : '' ) . '. Not scored: studies disagree on the ideal by engine.' : 'No sentences found' ),
 		fmg_scan_note( 'N_promo', 'Promotional terms', 0 === $promo, $promo . ' promotional term(s). Not scored: the evidence points both ways.' ),
@@ -3247,11 +3606,11 @@ add_shortcode( 'fmg_readability_scan', 'fmg_scan_shortcode' );
  * Render the scanner.
  */
 function fmg_scan_shortcode() {
-	wp_register_style( 'fmg-scan', false, array(), '3.0.0' );
+	wp_register_style( 'fmg-scan', false, array(), '3.1.0' );
 	wp_enqueue_style( 'fmg-scan' );
 	wp_add_inline_style( 'fmg-scan', fmg_scan_css() );
 
-	wp_register_script( 'fmg-scan', '', array(), '3.0.0', true );
+	wp_register_script( 'fmg-scan', '', array(), '3.1.0', true );
 	wp_enqueue_script( 'fmg-scan' );
 	wp_add_inline_script(
 		'fmg-scan',
@@ -3259,7 +3618,6 @@ function fmg_scan_shortcode() {
 			array(
 				'endpoint' => esc_url_raw( rest_url( 'fmg/v1/scan' ) ),
 				'nonce'    => wp_create_nonce( 'wp_rest' ),
-				'contact'  => FMG_SCAN_CONTACT,
 			)
 		) . ';',
 		'before'
@@ -3269,11 +3627,15 @@ function fmg_scan_shortcode() {
 	ob_start();
 	?>
 	<div class="fmg-scan" id="fmg-scan">
-		<form class="fmg-scan__form" novalidate>
+		<form class="fmg-scan__form" novalidate
+			toolname="Fernwell Scanner 3.0"
+			tooldescription="Scans one public web page the way an AI crawler reads it. Returns an eligibility check for each AI engine, a Legibility score, and a Citability score."
+			toolautosubmit>
 			<label class="fmg-scan__label" for="fmg-scan-url">Your website address</label>
 			<div class="fmg-scan__row">
 				<input
 					type="url"
+					name="url"
 					id="fmg-scan-url"
 					class="fmg-scan__input"
 					placeholder="example.com"
@@ -3285,7 +3647,7 @@ function fmg_scan_shortcode() {
 			<p class="fmg-scan__note">
 				One page, read the way an AI crawler reads it. You get an eligibility check for each engine,
 				from that engine&#8217;s own published rules, and two scores: Legibility, how well a machine can read you,
-				and Citability, whether the page carries what a citation needs. Namability, who gets named in the answer, is the audit.
+				and Citability, whether the page carries what a citation needs. Namability, who gets named in the answer, takes a benchmark across engines and questions, so a single-page scan does not score it.
 			</p>
 		</form>
 		<div class="fmg-scan__status" role="status" aria-live="polite"></div>
@@ -3422,15 +3784,18 @@ function fmg_scan_css() {
   font-weight: 600; cursor: pointer;
 }
 .fmg-cta__btn:hover { background: var(--fmg-accent-hover); color: #fff; }
-.fmg-cta__btn--ghost { background: transparent; color: var(--fmg-accent); border: 1px solid #c2c8bc; }
-.fmg-cta__btn--ghost:hover { background: transparent; color: var(--fmg-accent-hover); border-color: var(--fmg-accent); }
 .fmg-cta__btn:focus-visible { outline: 3px solid var(--fmg-accent); outline-offset: 2px; }
-.fmg-cta__hint { font-size: .82rem; color: var(--fmg-ink-soft); margin: 14px 0 0; }
+.fmg-cta__btn.fmg-check__prompt { margin-top: 10px; padding: 7px 14px; font-size: .84rem; }
 
 @media (max-width: 560px) {
   .fmg-score { padding: 28px 22px; gap: 22px; }
   .fmg-cta { padding: 26px 22px; }
-  .fmg-elig th:nth-child(3), .fmg-elig td:nth-child(3) { display: none; }
+  /* Stack the reason under engine and state instead of dropping it. */
+  .fmg-elig thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .fmg-elig tr { display: grid; grid-template-columns: auto 1fr; column-gap: 12px; border-bottom: 1px solid var(--fmg-line); }
+  .fmg-elig td { border-bottom: 0; }
+  .fmg-elig td.fmg-elig__reason { grid-column: 1 / -1; padding-top: 0; }
+  .fmg-elig__engine, .fmg-elig__state { white-space: normal; }
 }
 @media (prefers-reduced-motion: reduce) {
   .fmg-score__arc, .fmg-cat__fill { transition: none; }
@@ -3458,13 +3823,18 @@ function fmg_scan_js() {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   };
-  var pts = function (n) { return String(Math.round(n)); };
+  var pts = function (n, d) { d = d || 10; return String(Math.round(n * d) / d); };
   var STATE_WORD = { eligible: 'Eligible', ineligible: 'Not eligible', reduced: 'Reduced', indeterminate: 'Indeterminate', undocumented: 'Not documented' };
 
   form.addEventListener('submit', function (e) {
     e.preventDefault();
     var url = input.value.trim();
-    if (!url) { setStatus('Enter a website address to scan.', 'error'); return; }
+    var agent = e.agentInvoked && typeof e.respondWith === 'function';
+    if (!url) {
+      setStatus('Enter a website address to scan.', 'error');
+      if (agent) e.respondWith(Promise.resolve('Enter a website address to scan.'));
+      return;
+    }
 
     button.disabled = true;
     button.textContent = 'Scanning';
@@ -3472,7 +3842,7 @@ function fmg_scan_js() {
     results.innerHTML = '';
     setStatus('Reading the page the way a crawler would. This takes a few seconds.', 'busy');
 
-    fetch(window.FMG_SCAN.endpoint, {
+    var done = fetch(window.FMG_SCAN.endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-WP-Nonce': window.FMG_SCAN.nonce },
       body: JSON.stringify({ url: url })
@@ -3480,19 +3850,24 @@ function fmg_scan_js() {
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
       .then(function (res) {
         if (!res.ok) {
-          setStatus((res.body && res.body.message) || 'The scan did not complete. Try again in a moment.', 'error');
-          return;
+          var msg = (res.body && res.body.message) || 'The scan did not complete. Try again in a moment.';
+          setStatus(msg, 'error');
+          return msg;
         }
         setStatus('', 'done');
         render(res.body);
+        return res.body;
       })
       .catch(function () {
-        setStatus('The scan did not complete. Check the address and try again.', 'error');
+        var msg = 'The scan did not complete. Check the address and try again.';
+        setStatus(msg, 'error');
+        return msg;
       })
       .finally(function () {
         button.disabled = false;
         button.textContent = 'Scan my site';
       });
+    if (agent) e.respondWith(done);
   });
 
   function setStatus(msg, state) {
@@ -3515,7 +3890,7 @@ function fmg_scan_js() {
 
   function statesHtml(states) {
     if (!states.reasons || !states.reasons.length) return '';
-    var head = states.unscorable ? 'This page cannot be scored from its HTML' : 'Access is indeterminate';
+    var head = states.unscorable ? 'This page cannot be scored from its HTML' : (states.access === 'indeterminate' ? 'Access is indeterminate' : 'The canonical tag points to another URL');
     var html = '<div class="fmg-state" tabindex="-1"><h3>' + esc(head) + '</h3>';
     states.reasons.forEach(function (r) { html += '<p>' + esc(r) + '</p>'; });
     return html + '</div>';
@@ -3553,7 +3928,6 @@ function fmg_scan_js() {
       band = 'Unscorable';
       summary = 'There is not enough server-side text to evaluate. See the note above.';
     } else {
-      var offset = C - (C * group.score) / 100;
       num = '<div class="fmg-score__num">' + group.score + '</div>';
       band = group.band.label;
       summary = group.band.summary;
@@ -3594,7 +3968,7 @@ function fmg_scan_js() {
       html += '<section class="fmg-cat">'
         + '<div class="fmg-cat__head"><h3 class="fmg-cat__name">' + esc(cat.label)
         + '<span class="fmg-cat__conf">evidence: ' + esc(cat.confidence) + '</span></h3>'
-        + '<span class="fmg-cat__pts">' + (cat.applicable ? pts(cat.earned) + ' of ' + cat.weight : 'not applicable') + '</span></div>'
+        + '<span class="fmg-cat__pts">' + (cat.applicable ? pts(cat.earned, 100) + ' of ' + cat.weight : 'not applicable') + '</span></div>'
         + '<p class="fmg-cat__blurb">' + esc(cat.blurb) + '</p>'
         + '<div class="fmg-cat__bar"><div class="fmg-cat__fill" style="width:0%" data-pct="' + pct + '"></div></div>'
         + '<ul class="fmg-checks">';
@@ -3606,7 +3980,9 @@ function fmg_scan_js() {
           + '<div><div class="fmg-check__label">' + esc(c.label) + score
           + '<span class="sr-only">: ' + wordFor(state) + '</span></div>'
           + (c.detail ? '<div class="fmg-check__detail">' + esc(c.detail) + '</div>' : '')
-          + ((state === 'fail' || state === 'partial') && c.fix ? '<div class="fmg-check__fix">' + esc(c.fix) + '</div>' : '')
+          + ((state === 'fail' || state === 'partial') && c.fix ? '<div class="fmg-check__fix">' + esc(c.fix) + '</div>'
+            + '<button type="button" class="fmg-cta__btn fmg-check__prompt" data-check="' + esc(c.label) + '" data-pts="' + pts(c.earned) + ' of ' + c.weight
+            + '" data-cat="' + esc(cat.label) + '" data-found="' + esc(c.detail || '') + '" data-fix="' + esc(c.fix) + '">Copy AI fix-it prompt</button>' : '')
           + '</div></li>';
       });
       html += '</ul></section>';
@@ -3635,7 +4011,7 @@ function fmg_scan_js() {
       + scoreCard(data.citability, 'Citability', '')
       + (data.citability.score === null ? '' : catsHtml(data.citability.clusters))
       + obsHtml(data.observations || [])
-      + '<p class="fmg-scan__fine">This free scan is informational. It reads one page against fixed rules from one host with two user agents, so it sees how the site treats our scanner, not how it treats a verified engine crawler. It cannot see whether the page is in any engine’s index, how it ranks when an engine searches, who mentions you elsewhere on the web, a Search Console generative AI setting, or a CDN rule aimed at verified crawlers. A scan is reproducible only for the same served page and the same scan date. A high score is raw material, not a forecast. A full Fernwell Media Group audit measures more, and its findings can differ.</p>';
+      + '<p class="fmg-scan__fine">This free scan is informational. It reads one page against fixed rules from one host with two user agents, so it sees how the site treats our scanner, not how it treats a verified engine crawler. It cannot see whether the page is in any engine’s index, how it ranks when an engine searches, who mentions you elsewhere on the web, a Search Console generative AI setting, or a CDN rule aimed at verified crawlers. A scan is reproducible only for the same served page and the same scan date. A high score is raw material, not a forecast. A benchmark across engines and questions measures more, and its findings can differ.</p>';
 
     html += ''
       + '<div class="fmg-cta">'
@@ -3644,12 +4020,9 @@ function fmg_scan_js() {
       + '<p>A crawl by itself cannot measure namability. '
       + 'It requires asking real questions in leading search and answer engines, then measuring how often '
       + 'you’re named against your competitors.</p>'
-      + '<p>Send us your result, and we’ll tell you what it means for your market.</p>'
       + '<div class="fmg-cta__actions">'
-      + '<a class="fmg-cta__btn" id="fmg-mailto" href="#">Send these results to Fernwell</a>'
-      + '<button type="button" class="fmg-cta__btn fmg-cta__btn--ghost" id="fmg-copy">Copy results</button>'
+      + '<button type="button" class="fmg-cta__btn" id="fmg-copy">Copy results</button>'
       + '</div>'
-      + '<p class="fmg-cta__hint">Opens your email app with the summary already written. Nothing is sent until you send it.</p>'
       + '</div>';
 
     results.innerHTML = html;
@@ -3695,7 +4068,7 @@ function fmg_scan_js() {
       var scores = [];
       Object.keys(axis.clusters).forEach(function (key) {
         var cat = axis.clusters[key];
-        scores.push(cat.label + ' ' + (cat.applicable ? pts(cat.earned) + '/' + cat.weight : 'n/a'));
+        scores.push(cat.label + ' ' + (cat.applicable ? pts(cat.earned, 100) + '/' + cat.weight : 'n/a'));
         cat.checks.forEach(function (c) {
           if (c.state === 'fail' || c.state === 'partial') failed.push('- ' + cat.label + ': ' + c.label + ' (' + pts(c.earned) + '/' + c.weight + (c.detail ? ', ' + c.detail : '') + ')');
         });
@@ -3713,14 +4086,7 @@ function fmg_scan_js() {
       lines.push('All applicable checks passed.');
     }
     lines.push('');
-    lines.push('I would like to know what this means for how AI engines answer questions in my market.');
-    lines.push('');
-    lines.push('My three biggest competitors:');
-    lines.push('1.');
-    lines.push('2.');
-    lines.push('3.');
-    lines.push('');
-    lines.push('This free scan is informational. A full audit measures more, and its findings can differ.');
+    lines.push('This free scan is informational. A benchmark across engines and questions measures more, and its findings can differ.');
 
     return lines.join('\n');
   }
@@ -3729,46 +4095,56 @@ function fmg_scan_js() {
     var body = summarize(data);
     var leg = data.legibility.score === null ? 'unscored' : data.legibility.score + ' legible';
     var cit = data.citability.score === null ? 'unscored' : data.citability.score + ' citable';
-    var subject = 'AI Visibility: ' + leg + '/' + cit + ' for ' + data.host;
-    var mailto = 'mailto:' + window.FMG_SCAN.contact
-      + '?subject=' + encodeURIComponent(subject)
-      + '&body=' + encodeURIComponent(body);
-
-    var link = document.getElementById('fmg-mailto');
-    if (mailto.length > 1900) {
-      // Some mail clients truncate long mailto links. Trim to the scores plus the engine list.
-      var short = body.split('\n').slice(0, 18).join('\n')
-        + '\n\n(Full results copied separately.)';
-      mailto = 'mailto:' + window.FMG_SCAN.contact
-        + '?subject=' + encodeURIComponent(subject)
-        + '&body=' + encodeURIComponent(short);
-    }
-    link.setAttribute('href', mailto);
+    var heading = 'AI Visibility: ' + leg + '/' + cit + ' for ' + data.host;
 
     var copy = document.getElementById('fmg-copy');
     copy.addEventListener('click', function () {
-      var payload = subject + '\n\n' + body;
-      var done = function () {
-        copy.textContent = 'Copied';
-        setTimeout(function () { copy.textContent = 'Copy results'; }, 2200);
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(payload).then(done).catch(fallback);
-      } else {
-        fallback();
-      }
-      function fallback() {
-        var ta = document.createElement('textarea');
-        ta.value = payload;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'absolute';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); done(); } catch (e) { copy.textContent = 'Select and copy manually'; }
-        document.body.removeChild(ta);
-      }
+      copyText(copy, 'Copy results', heading + '\n\n' + body);
     });
+    results.querySelectorAll('.fmg-check__prompt').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        copyText(btn, 'Copy AI fix-it prompt', promptFor(btn, data.url));
+      });
+    });
+  }
+
+  function promptFor(btn, url) {
+    var found = btn.getAttribute('data-found');
+    var lines = [
+      'I ran the Fernwell Scanner on ' + url + ' and one check came up short. Help me fix it.',
+      '',
+      'Check: ' + btn.getAttribute('data-check') + ' (' + btn.getAttribute('data-pts') + ', ' + btn.getAttribute('data-cat') + ')'
+    ];
+    if (found) lines.push('What the scanner found: ' + found);
+    lines.push(
+      'Suggested fix: ' + btn.getAttribute('data-fix'),
+      '',
+      'Tell me exactly what to change on this page, and show the corrected code or markup. If you need the page source or my platform first, ask me.'
+    );
+    return lines.join('\n');
+  }
+
+  function copyText(btn, label, payload) {
+    var done = function () {
+      btn.textContent = 'Copied';
+      setTimeout(function () { btn.textContent = label; }, 2200);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(payload).then(done).catch(fallback);
+    } else {
+      fallback();
+    }
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = payload;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'absolute';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) { btn.textContent = 'Select and copy manually'; }
+      document.body.removeChild(ta);
+    }
   }
 })();
 JS;

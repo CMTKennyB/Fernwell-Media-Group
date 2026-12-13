@@ -24,11 +24,7 @@
 <header class="site">
   <div class="wrap nav">
     <a class="brand" href="<?php echo esc_url( home_url( '/' ) ); ?>">
-      <span class="tile">FMG</span>
-      <span class="words">
-        <span class="top">Fernwell</span><br>
-        <span class="bot">Media Group</span>
-      </span>
+      <img src="<?php echo esc_url( get_template_directory_uri() . '/assets/images/fernwell-lockup.svg' ); ?>" alt="Fernwell Media Group" width="246" height="50">
     </a>
     <button class="nav-toggle" aria-expanded="false" aria-controls="site-nav">
       <span class="nav-toggle__bars" aria-hidden="true"><span></span><span></span><span></span></span>
@@ -36,11 +32,13 @@
     </button>
     <nav class="links" id="site-nav" aria-label="Primary">
       <a href="<?php echo esc_url( home_url( '/#how' ) ); ?>">How it works</a>
-      <a href="<?php echo esc_url( home_url( '/#services' ) ); ?>">Services</a>
+      <?php if ( fernwell_book_url() ) : ?>
+      <a href="<?php echo esc_url( home_url( '/#book' ) ); ?>">Book</a>
+      <?php endif; ?>
       <a href="<?php echo esc_url( home_url( '/#faq' ) ); ?>">FAQ</a>
       <a href="<?php echo esc_url( home_url( '/#about' ) ); ?>">About</a>
-      <a href="<?php echo esc_url( home_url( '/answers/' ) ); ?>">Answers</a>
-      <a class="cta" href="mailto:hello@fernwellgroup.com?subject=Request%20your%20audit">Request your audit</a>
+      <a href="<?php echo esc_url( fernwell_answers_url() ); ?>">Answers</a>
+      <a class="cta" href="<?php echo esc_url( home_url( '/#scan' ) ); ?>">Run the free scan</a>
     </nav>
   </div>
 </header>

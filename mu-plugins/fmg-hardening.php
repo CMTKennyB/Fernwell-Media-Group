@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: FMG Security Hardening
- * Description: Baseline hardening for the Fernwell site: security headers, XML-RPC dead (403), username enumeration closed, version fingerprint removed.
- * Version:     1.1.0
+ * Description: Baseline hardening for the Fernwell site: security headers, XML-RPC dead (403), comment feeds dead (410), username enumeration closed, version fingerprint removed.
+ * Version:     1.2.0
  * Author:      Fernwell Media Group
  *
  * Drop this file directly into wp-content/mu-plugins/ (no subfolder: mu-plugins
@@ -65,6 +65,19 @@ add_filter(
 // And stop advertising the dead endpoint: the EditURI/RSD link in the head
 // exists only to tell remote publishing clients where XML-RPC lives.
 remove_action( 'wp_head', 'rsd_link' );
+
+/* Comment feeds (comments are off site-wide): 410 and no <head> link. */
+add_action(
+	'template_redirect',
+	function () {
+		if ( is_comment_feed() ) {
+			status_header( 410 );
+			nocache_headers();
+			exit;
+		}
+	}
+);
+add_filter( 'feed_links_show_comments_feed', '__return_false' );
 
 /*
  * Username enumeration. The REST users endpoint and author archives both leak

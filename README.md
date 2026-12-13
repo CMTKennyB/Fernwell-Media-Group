@@ -1,6 +1,6 @@
 # Fernwell Media Group
 
-WordPress code for **Fernwell Media Group**, an independent Answer Engine Optimization (AEO) consultancy founded by Kenneth Raymond.
+WordPress code for **Fernwell Media Group**, an Answer Engine Optimization (AEO) research and education project founded by Kenneth Raymond.
 
 © 2026 Kenneth Raymond. All rights reserved. Do not copy, modify, or redistribute without permission.
 
@@ -17,7 +17,8 @@ A custom theme with no page builder and no SEO plugin. The theme writes its own 
 | File | Role |
 | --- | --- |
 | `style.css` | Design system: color tokens, typography, components, post styles |
-| `functions.php` | Theme setup, head metadata (description, Open Graph, Twitter), the JSON-LD graph, llms.txt, sitemap rules, reading time, and removal of unused core output (comments, tags, emoji scripts) |
+| `functions.php` | Theme setup, head metadata (description, Open Graph, Twitter), the homepage FAQ copy, llms.txt, sitemap rules, reading time, and removal of unused core output (comments, tags, emoji scripts) |
+| `inc/schema.php` | The JSON-LD graph |
 | `inc/post-meta.php` | Search & Social panel on posts: SEO title, meta description, canonical URL, social image, noindex, live share preview |
 | `header.php`/`footer.php` | Site header and footer, skip link, main landmark, copyright year |
 | `front-page.php` | Homepage |
@@ -39,7 +40,7 @@ Stone paper background, deep green ink, and apricot accents, with Space Grotesk 
 
 ### Structured data
 
-Each page outputs one connected JSON-LD graph: the organization and its founder on every page, WebSite and WebPage everywhere, Service and FAQPage on the homepage, BreadcrumbList on posts and pages, and Blog and BlogPosting on Fernwell Answers. FAQ and service entries match the visible page copy word for word.
+Each page outputs one connected JSON-LD graph: the organization, its founder, and the WebSite on every page; a WebPage for the page's own address on the homepage, posts, pages, and every page of the Answers listing (not on 404s or search results); FAQPage as part of the homepage (plus Book once the book's store URL is set); BreadcrumbList on posts and pages; and Blog and BlogPosting on Fernwell Answers. Each page and its main entity reference each other both ways. The homepage FAQ copy and its schema share one source, and book entries match the visible page copy word for word.
 
 ## Must-use plugins: `mu-plugins/`
 
@@ -49,7 +50,3 @@ Each page outputs one connected JSON-LD graph: the organization and its founder 
 | `fmg-analytics.php` | Google Analytics 4, blocked until the visitor consents through WPConsent; runs on production only and never for administrators |
 | `fmg-readability-scan.php` | The FMG AI Legibility & Citability Scanner: shortcode `[fmg_readability_scan]` and REST endpoint `POST /wp-json/fmg/v1/scan`. Reports whether each major answer engine may use a page and scores the page on Legibility and Citability. Keeps an anonymous score log (no URLs, hosts, or IP addresses) with a report under Tools > Scan Scores |
 | `fmg-hardening.php` | Security headers, XML-RPC disabled, username enumeration blocked, version numbers removed from output |
-
-## Setup
-
-Use this directory as `wp-content` in a WordPress install and activate the Fernwell theme. Then open Settings > Permalinks and click Save Changes so `/llms.txt` resolves.

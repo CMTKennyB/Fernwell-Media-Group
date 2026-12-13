@@ -3,6 +3,137 @@
 All notable changes to the Fernwell Media site code (the `fernwell` theme and mu-plugins) are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [3.1.0] - 2026-12-13
+
+### Added
+
+- FAQPage structured data on each answer post.
+- Content-Signal line in robots.txt.
+- WebMCP tool annotation on the scan form.
+- Copy AI fix-it prompt button on each scan check with a fix.
+
+### Changed
+
+- **fmg-hardening (v1.2.0)**: comment feeds return 410 and the comment-feed `<link>` is dropped from `<head>`.
+- **fmg-analytics → fmg-tag-manager (v2.0.0)**: GA4 now loads through Google Tag Manager (container `GTM-KWXRS796`) instead of directly. Consent gating preserved; `<noscript>` iframe added on `wp_body_open`.
+- **The site is now a research and education resource.** Fernwell Media
+  Group no longer offers consulting. The homepage, header, posts, structured
+  data, llms.txt and robots.txt now describe a project that studies how AI
+  engines read, cite, and name their sources, and publishes the method.
+- **Homepage**: the hero leads with the free scan and Fernwell Answers. "How
+  does AEO work in practice?" walks through measuring, fixing, and
+  monitoring as steps you can take yourself. The Services section and the
+  spot-check offer are gone, and FAQ answers point to the free scan and to
+  repeat measurement instead of paid work.
+- **New logo**: the header shows the new Fernwell Media Group lockup in
+  place of the FMG text badge.
+- **Book surfaces**: the homepage book section, Book nav link, post button,
+  sitemap entry, Book structured data, and llms.txt line now render and link
+  to the book's store URL (`FERNWELL_BOOK_URL`); the book buttons open in a
+  new tab.
+- **Header and posts**: the header button and the closing call to action on
+  every answer now say "Run the free scan."
+- **Scanner**: the form note and both disclaimers now explain that
+  namability takes a benchmark across engines and questions, rather than
+  pointing to an audit. The scan limit message no longer offers to run scans
+  by email. Results no longer offer to send your scan to Fernwell: the email
+  button and its invitation are gone, "Copy results" remains, and the copied
+  summary ends with your scores and checks, with no competitor prompt.
+- **Legal pages**: the Terms and Privacy Policy no longer refer to consulting
+  services or engagements.
+- **Not-found page**: the message now describes Fernwell as a site, not a
+  company.
+- **Structured data**: the organization's `sameAs` now points to the public
+  source repository, github.com/CMTKennyB/Fernwell-Media-Group. Pages
+  and what they present now reference each other both ways (`mainEntity` and
+  `mainEntityOfPage`): the Fernwell Answers listing with the blog, and each
+  answer with its article.
+- **Structured data**: the organization's `sameAs` now includes the Fernwell
+  Media Group LinkedIn company page; the founder's `sameAs` keeps his personal
+  LinkedIn profile alongside his Amazon author store.
+- Homepage structured data emits WebPage, Organization, WebSite, and
+  FAQPage as separate top-level nodes.
+- Answers listing now emits CollectionPage structured data.
+- **Structured data accuracy**: later pages of the Fernwell Answers listing
+  now describe their own address, matching their canonical link, instead of
+  claiming to be the first page. Not-found pages and search results no
+  longer describe themselves as the homepage; they carry only the site-wide
+  organization, founder, and website details.
+- **Structured data safety**: the data block now escapes characters that
+  could otherwise end it early inside the page.
+- **One source for the homepage FAQ**: the visible questions and answers and
+  their structured data now come from the same copy, so the two cannot drift
+  apart. The structured data code now lives in its own file,
+  `themes/fernwell/inc/schema.php`.
+- **Fernwell Answers byline**: every answer is now credited to Kenneth
+  Raymond, on the page, in the feed, and in the structured data.
+- **Founder details**: the founder's structured data now describes his work
+  as an author, researcher, and software developer, lists his areas of
+  expertise in full, and links his Amazon author page.
+
+### Added
+
+- **Privacy Policy: Free Page Scanner section** explains what the scanner
+  keeps: a one-way hash of your IP address for the hourly scan limit, a
+  fifteen-minute copy of each result, and an anonymous score record with no
+  addresses.
+
+- **Book support, hidden until launch**: once the store link for *The
+  Fernwell Scanner 3.0* is set, the book appears on the homepage, in the
+  header, at the end of every answer, in the sitemap, in llms.txt, and as a
+  Book entry in the structured data.
+
+- **Site Health: robots.txt check** confirms crawlers get the site's own
+  crawler policy. It warns when a robots.txt file in the site root replaces
+  the policy, or when a host, CDN, or another plugin changes the file on the
+  way out.
+
+### Fixed
+
+- **Scanner accuracy pass**: the result rows and the dial now read the same number, and the date, token-count, local-business and repeated-term checks each read truer.
+- Scanner site identity check reads `sameAs` from the Organization node, accepts nonprofit registries, and names only the failing half in its fix.
+- **Scanner safety**: the scanner now connects only to the exact address it
+  checked, so a site cannot redirect it to a private network mid-scan. The
+  hourly scan limit holds when many scans arrive at once, and every scan
+  stops at its time limit, redirects included.
+- **Scanner on phones**: the reason behind each engine's result now shows
+  under the engine name instead of being hidden on small screens.
+- **Scanner privacy**: the anonymous score record no longer keeps the
+  written reasons behind a result, which could quote a page address.
+- **Scanner reliability**: a site that sends two redirect locations no
+  longer breaks the scan, and the hourly limit now applies before the
+  scanner looks up an address.
+- **Posts set to noindex** no longer appear in llms.txt, the blog's
+  structured data, the homepage list of answers, or the 404 page, matching
+  the sitemaps.
+- **robots.txt for named crawlers**: the AI, answer-engine, and search
+  crawlers welcomed by name, Bingbot among them, now skip the admin area and
+  internal search results, like every other crawler. Search results are now
+  kept out of the crawl on every page, not only the homepage.
+- **Sitemap addresses**: the XML sitemap and its stylesheet now appear only
+  at /sitemap.xml and /sitemap.xsl, never as a copy of another page. A
+  "sitemap" parameter on an ordinary link no longer redirects visitors to
+  the sitemap.
+- **Sitemap reliability**: stray output from elsewhere on the site can no
+  longer break the sitemap, a malformed entry is left out instead of
+  corrupting the file, and a post with a missing date no longer shows the
+  year -0001.
+- **Sitemap speed**: the URL list is cached and refreshed whenever a post
+  changes. Engines that already hold the current sitemap get a short "not
+  modified" reply. Past 50,000 addresses, the sitemap becomes an index of
+  numbered files, as the sitemap standard requires.
+- **Sitemap browser view**: it shows the new Fernwell Media Group lockup,
+  takes its look from the site's own stylesheet so the two stay matched,
+  renders in standards mode, keeps its links visible on phones, and no
+  longer prints an empty "Last modified" label.
+- **One address for machine files**: the sitemap, its stylesheet, and
+  llms.txt now send visitors from www and any other alternate address to
+  the main domain, like every other page, instead of serving a second copy.
+- **Permalinks after a deploy**: new or changed site addresses, llms.txt
+  included, now take effect on their own without a manual permalink save.
+
 ## [3.0.0] - 2026-09-26
 
 ### Added
