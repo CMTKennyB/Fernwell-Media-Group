@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - FAQPage structured data on each answer post.
+- Content-Signal line in robots.txt.
+- WebMCP tool annotation on the scan form.
+- Copy AI fix-it prompt button on each scan check with a fix.
 
 ### Changed
 
@@ -87,6 +90,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Scanner accuracy pass**: the result rows and the dial now read the same number, and the date, token-count, local-business and repeated-term checks each read truer.
+- Scanner site identity check reads `sameAs` from the Organization node, accepts nonprofit registries, and names only the failing half in its fix.
 - **Scanner safety**: the scanner now connects only to the exact address it
   checked, so a site cannot redirect it to a private network mid-scan. The
   hourly scan limit holds when many scans arrive at once, and every scan

@@ -248,6 +248,7 @@ function fmg_aeo_robots( $output, $is_public ) {
 
 # Default: everyone allowed, minus admin and internal search
 User-agent: *
+Content-Signal: search=yes, ai-input=yes, ai-train=yes
 Allow: /
 Disallow: /wp-admin/
 Allow: /wp-admin/admin-ajax.php
@@ -281,6 +282,7 @@ User-agent: CCBot
 User-agent: Bytespider
 User-agent: xAI-Grok
 User-agent: GrokBot
+Content-Signal: search=yes, ai-input=yes, ai-train=yes
 Allow: /
 Disallow: /wp-admin/
 Allow: /wp-admin/admin-ajax.php
