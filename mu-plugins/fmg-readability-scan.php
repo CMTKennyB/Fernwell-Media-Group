@@ -2,7 +2,7 @@
 /**
  * Plugin Name: FMG AI Legibility & Citability Scanner
  * Description: Deterministic single-URL scan. Reports per-engine eligibility states from each operator's published rules, then scores whether a machine can read the page (Legibility) and whether the page carries what a citation needs (Citability). Shortcode: [fmg_readability_scan]. Logs anonymous scores for the Tools > Scan Scores dataset.
- * Version:     3.0.0
+ * Version:     3.1.0
  * Author:      Fernwell Media Group
  *
  * Drop this file directly into wp-content/mu-plugins/ (no subfolder: mu-plugins
@@ -3606,11 +3606,11 @@ add_shortcode( 'fmg_readability_scan', 'fmg_scan_shortcode' );
  * Render the scanner.
  */
 function fmg_scan_shortcode() {
-	wp_register_style( 'fmg-scan', false, array(), '3.0.0' );
+	wp_register_style( 'fmg-scan', false, array(), '3.1.0' );
 	wp_enqueue_style( 'fmg-scan' );
 	wp_add_inline_style( 'fmg-scan', fmg_scan_css() );
 
-	wp_register_script( 'fmg-scan', '', array(), '3.0.0', true );
+	wp_register_script( 'fmg-scan', '', array(), '3.1.0', true );
 	wp_enqueue_script( 'fmg-scan' );
 	wp_add_inline_script(
 		'fmg-scan',
